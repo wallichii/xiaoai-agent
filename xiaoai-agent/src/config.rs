@@ -32,11 +32,35 @@ impl AppConfig {
             );
         }
         config.resolve_paths();
+        config.expand_api_keys();
         config.llm.base_url = openai_base_url(&config.llm.base_url);
         config.asr.open_ai.base_url = openai_base_url(&config.asr.open_ai.base_url);
         config.asr.openai_realtime.base_url =
             openai_realtime_base_url(&config.asr.openai_realtime.base_url);
         Ok(config)
+    }
+
+    /// 允许在 yaml 中用 `${VAR}` 引用环境变量，避免密钥落盘。
+    /// 变量缺失时保留原字面值，交由请求阶段报鉴权错误，而不是静默换成空串。
+    fn expand_api_keys(&mut self) {
+        for value in [
+            &mut self.llm.api_key,
+            &mut self.asr.open_ai.api_key,
+            &mut self.asr.openai_realtime.api_key,
+            &mut self.asr.dashscope.api_key,
+            &mut self.asr.qwen_realtime.api_key,
+            &mut self.agent.web_search.api_key,
+        ] {
+            let Some(name) = value
+                .strip_prefix("${")
+                .and_then(|inner| inner.strip_suffix('}'))
+            else {
+                continue;
+            };
+            if let Ok(secret) = std::env::var(name) {
+                *value = secret;
+            }
+        }
     }
 
     fn resolve_paths(&mut self) {

@@ -3,10 +3,13 @@
 set -u
 
 AGENT_HOME=${XIAOAI_AGENT_HOME:-/data/open-xiaoai}
+# 可选：从本地 env.sh 注入密钥，agent.yaml 里只写 ${VAR} 占位符。
+[ -f "$AGENT_HOME/env.sh" ] && . "$AGENT_HOME/env.sh"
 AGENT_BIN=${XIAOAI_AGENT_BIN:-$AGENT_HOME/xiaoai-agent}
 AGENT_CONFIG=${XIAOAI_AGENT_CONFIG:-$AGENT_HOME/agent.yaml}
-AGENT_LOG=${XIAOAI_AGENT_LOG:-$AGENT_HOME/xiaoai-agent.log}
+# 日志放 /tmp，避免落在 NAND 的 /data 上。
 RUNTIME_DIR=${XIAOAI_RUNTIME_DIR:-/tmp/xiaoai-agent}
+AGENT_LOG=${XIAOAI_AGENT_LOG:-$RUNTIME_DIR/xiaoai-agent.log}
 PID_FILE=$RUNTIME_DIR/xiaoai-agent.pid
 WATCHDOG_PID_FILE=$RUNTIME_DIR/watchdog.pid
 LOCK_DIR=$RUNTIME_DIR/launcher.lock
@@ -80,6 +83,11 @@ stop_pns() {
     for name in $PNS_PROCESS_NAMES; do
         killall "$name" 2>/dev/null || true
     done
+    # procd 会缓存已注册实例的命令行，并在进程被杀后按 respawn 配置重新拉起。
+    # 上一次恢复原生前端时注册的是带 `-r opus32` 的实例，如果它留在 procd 里，
+    # takeover 期间会被重新拉起，agent 因收到 opus32 注册而直接退出。
+    # 这里显式删除服务定义，确保后续 start 用的是打过补丁的 PCM 命令行。
+    ubus call service delete '{"name":"pns"}' >/dev/null 2>&1 || true
     i=0
     while [ "$i" -lt 5 ]; do
         [ -z "$(pns_pids)" ] && return 0
