@@ -112,7 +112,10 @@ impl AgentRuntime {
             .tool(ResumeMusicPlayback::new(music.clone()))
             .tool(PlayNextMusic::new(music.clone()))
             .tool(PlayPreviousMusic::new(music.clone()))
-            .tool(GetMusicStatus::new(music))
+            .tool(GetMusicStatus::new(music.clone()))
+            .tool(ListMusicPlaylists::new(music.clone()))
+            .tool(PlayMusicPlaylist::new(music.clone()))
+            .tool(PlayDailyMusic::new(music))
             .run();
 
         let mcp = McpConnections::connect(config.clone(), tool_server.clone()).await;

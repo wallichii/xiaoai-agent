@@ -538,6 +538,7 @@ pub struct MusicConfig {
     pub interruption: MusicInterruptionConfig,
     pub netease: NeteaseConfig,
     pub navidrome: NavidromeConfig,
+    pub qq: QqConfig,
 }
 
 impl Default for MusicConfig {
@@ -548,6 +549,7 @@ impl Default for MusicConfig {
             interruption: MusicInterruptionConfig::default(),
             netease: NeteaseConfig::default(),
             navidrome: NavidromeConfig::default(),
+            qq: QqConfig::default(),
         }
     }
 }
@@ -656,6 +658,30 @@ impl Default for NeteaseConfig {
             default_level: "standard".to_string(),
             timeout_s: 5.0,
             login_on_start: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct QqConfig {
+    /// 自建 QQ 音乐 API 服务地址（qq-music-api，默认端口 3200）。
+    pub api_base_url: String,
+    /// 服务端扫码登录后签发的会话 token，请求时通过 `x-qq-session` 头传给服务。
+    /// 留空表示匿名访问，只能搜索和取公开歌曲链接，歌单类接口会失败。
+    pub session: String,
+    /// 默认音质：m4a / 128 / 320 / flac / ape / best。
+    pub quality: String,
+    pub timeout_s: f64,
+}
+
+impl Default for QqConfig {
+    fn default() -> Self {
+        Self {
+            api_base_url: "http://127.0.0.1:3200".to_string(),
+            session: String::new(),
+            quality: "320".to_string(),
+            timeout_s: 8.0,
         }
     }
 }

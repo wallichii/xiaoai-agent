@@ -125,6 +125,15 @@ music:
     password: ""
     api_version: 1.16.1
     timeout_s: 5
+  qq:
+    # External qq-music-api service URL. QR login is done in that service's UI.
+    api_base_url: http://127.0.0.1:3200
+    # Session token issued after QR login; sent as the x-qq-session header.
+    # Leave empty for anonymous search only.
+    session: ""
+    # m4a, 128, 320, flac, ape, or best.
+    quality: "320"
+    timeout_s: 8
 
 airplay:
   enabled: false

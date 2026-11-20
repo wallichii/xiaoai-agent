@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use anyhow::Context;
+use rand::seq::SliceRandom;
 use rand::RngCore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -22,10 +24,18 @@ pub struct Song {
     pub fee: Option<Value>,
 }
 
+/// 队列只保存歌曲信息，播放链接在真正播放前才解析，避免一次性换取大量会过期的地址。
 #[derive(Debug, Clone, Serialize)]
 struct QueueItem {
     song: Song,
-    url: String,
+}
+
+/// 歌单摘要，id 对应服务端的歌单 tid。
+#[derive(Debug, Clone, Serialize)]
+struct PlaylistSummary {
+    id: String,
+    name: String,
+    song_count: u64,
 }
 
 #[derive(Debug, Default)]
@@ -50,6 +60,8 @@ pub struct MusicService {
     client: Client,
     state: Mutex<MusicState>,
     netease_cookie: Mutex<Option<String>>,
+    /// 已解析的播放链接缓存，按歌曲 id 保存；播放失败时会失效并重新解析一次。
+    url_cache: Mutex<HashMap<String, String>>,
 }
 
 impl MusicService {
@@ -60,6 +72,7 @@ impl MusicService {
             client: Client::new(),
             state: Mutex::new(MusicState::default()),
             netease_cookie: Mutex::new(None),
+            url_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -108,20 +121,17 @@ impl MusicService {
 
     pub async fn play_query(&self, query: &str, song_id: &str) -> Value {
         match self.resolve_one(query, song_id).await {
-            Ok(item) => {
-                let play = self.device.play_url(&item.url).await;
-                match play {
-                    Ok(()) => {
-                        let mut state = self.state.lock().await;
-                        state.current = Some(item.clone());
-                        state.queue.clear();
-                        state.history.clear();
-                        state.paused = false;
-                        json!({"playing": true, "song": item.song, "queue_size": state.queue.len()})
-                    }
-                    Err(err) => json!({"error": err.to_string(), "song": item.song}),
+            Ok(item) => match self.play_item(&item).await {
+                Ok(()) => {
+                    let mut state = self.state.lock().await;
+                    state.current = Some(item.clone());
+                    state.queue.clear();
+                    state.history.clear();
+                    state.paused = false;
+                    json!({"playing": true, "song": item.song, "queue_size": state.queue.len()})
                 }
-            }
+                Err(err) => json!({"error": err.to_string(), "song": item.song}),
+            },
             Err(err) => json!({"error": err.to_string()}),
         }
     }
@@ -333,6 +343,124 @@ impl MusicService {
         })
     }
 
+    pub async fn list_playlists(&self) -> Value {
+        match self.list_playlists_inner().await {
+            Ok(playlists) => json!({"playlists": playlists}),
+            Err(err) => json!({"error": err.to_string()}),
+        }
+    }
+
+    pub async fn play_playlist(&self, name: &str, id: &str) -> Value {
+        match self.play_playlist_inner(name, id).await {
+            Ok(value) => value,
+            Err(err) => json!({"error": err.to_string()}),
+        }
+    }
+
+    pub async fn play_daily(&self) -> Value {
+        match self.play_daily_inner().await {
+            Ok(value) => value,
+            Err(err) => json!({"error": err.to_string()}),
+        }
+    }
+
+    fn ensure_qq_provider(&self) -> anyhow::Result<()> {
+        require_music_enabled(&self.config)?;
+        anyhow::ensure!(
+            self.config.music.provider.trim() == "qq",
+            "歌单功能仅在 music.provider 为 qq 时可用，当前 provider 是 {}",
+            self.config.music.provider
+        );
+        Ok(())
+    }
+
+    async fn list_playlists_inner(&self) -> anyhow::Result<Vec<PlaylistSummary>> {
+        self.ensure_qq_provider()?;
+        self.qq_playlists().await
+    }
+
+    async fn play_playlist_inner(&self, name: &str, id: &str) -> anyhow::Result<Value> {
+        self.ensure_qq_provider()?;
+        let (tid, playlist) = if !id.trim().is_empty() {
+            (id.trim().to_string(), None)
+        } else {
+            let query = normalize_playlist_name(name);
+            anyhow::ensure!(!query.is_empty(), "请提供要播放的歌单名称或歌单 id（tid）");
+            let playlists = self.qq_playlists().await?;
+            anyhow::ensure!(!playlists.is_empty(), "当前 QQ 音乐账号下没有歌单");
+            let mut matched = playlists
+                .iter()
+                .filter(|playlist| normalize_playlist_name(&playlist.name) == query)
+                .collect::<Vec<_>>();
+            if matched.is_empty() {
+                matched = playlists
+                    .iter()
+                    .filter(|playlist| normalize_playlist_name(&playlist.name).contains(&query))
+                    .collect();
+            }
+            if matched.is_empty() {
+                let names = playlists
+                    .iter()
+                    .take(10)
+                    .map(|playlist| playlist.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join("、");
+                anyhow::bail!(
+                    "没有找到名称包含「{}」的歌单，现有歌单有：{}",
+                    name.trim(),
+                    names
+                );
+            }
+            if matched.len() > 1 {
+                let candidates = matched
+                    .iter()
+                    .map(|playlist| {
+                        json!({
+                            "id": playlist.id,
+                            "name": playlist.name,
+                            "song_count": playlist.song_count,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                return Ok(json!({
+                    "error": "找到多个同名的歌单，请让用户确认要播放哪一个，再用 id 重新调用",
+                    "candidates": candidates,
+                }));
+            }
+            (matched[0].id.clone(), Some(matched[0].clone()))
+        };
+
+        let songs = self.qq_playlist_songs(&tid).await?;
+        let items = songs
+            .into_iter()
+            .map(|song| QueueItem { song })
+            .collect::<Vec<_>>();
+        let played = self.start_queue(items).await?;
+        let queue_size = self.state.lock().await.queue.len();
+        Ok(json!({
+            "playing": true,
+            "song": played.song,
+            "playlist": playlist.map(|playlist| json!({
+                "id": playlist.id,
+                "name": playlist.name,
+                "song_count": playlist.song_count,
+            })),
+            "queue_size": queue_size,
+        }))
+    }
+
+    async fn play_daily_inner(&self) -> anyhow::Result<Value> {
+        self.ensure_qq_provider()?;
+        let songs = self.qq_daily_songs().await?;
+        let items = songs
+            .into_iter()
+            .map(|song| QueueItem { song })
+            .collect::<Vec<_>>();
+        let played = self.start_queue(items).await?;
+        let queue_size = self.state.lock().await.queue.len();
+        Ok(json!({"playing": true, "song": played.song, "queue_size": queue_size}))
+    }
+
     async fn resolve_one(&self, query: &str, song_id: &str) -> anyhow::Result<QueueItem> {
         let song = if !song_id.trim().is_empty() {
             self.song_detail(song_id.trim()).await?
@@ -343,8 +471,7 @@ impl MusicService {
                 .next()
                 .context("no songs found")?
         };
-        let url = self.song_url(&song.id).await?;
-        Ok(QueueItem { song, url })
+        Ok(QueueItem { song })
     }
 
     async fn search_inner(&self, query: &str, limit: usize) -> anyhow::Result<Vec<Song>> {
@@ -352,6 +479,7 @@ impl MusicService {
         match self.config.music.provider.as_str() {
             "netease" => self.search_netease(query, limit).await,
             "navidrome" => self.search_navidrome(query, limit).await,
+            "qq" => self.search_qq(query, limit).await,
             other => anyhow::bail!("Unsupported music provider: {other}"),
         }
     }
@@ -371,20 +499,19 @@ impl MusicService {
                     .unwrap_or_default();
                 Ok(songs.iter().map(parse_navidrome_song).collect())
             }
+            "qq" => self.random_qq(limit).await,
             _ => self.search_netease("", limit).await,
         }
     }
 
     async fn random_queue_items(&self, count: usize) -> anyhow::Result<Vec<QueueItem>> {
         let songs = self.random_songs(count.clamp(1, 100)).await?;
-        let mut items = Vec::new();
-        for song in songs {
-            if let Ok(url) = self.song_url(&song.id).await {
-                items.push(QueueItem { song, url });
-            }
-        }
+        let items = songs
+            .into_iter()
+            .map(|song| QueueItem { song })
+            .collect::<Vec<_>>();
         if items.is_empty() {
-            anyhow::bail!("no playable random songs resolved");
+            anyhow::bail!("没有可播放的歌曲，请稍后再试");
         }
         Ok(items)
     }
@@ -398,6 +525,7 @@ impl MusicService {
                 let item = data.get("song").context("song detail not found")?;
                 Ok(parse_navidrome_song(item))
             }
+            "qq" => self.qq_song_detail(song_id).await,
             _ => Ok(Song {
                 id: song_id.to_string(),
                 name: song_id.to_string(),
@@ -412,6 +540,7 @@ impl MusicService {
     async fn song_url(&self, song_id: &str) -> anyhow::Result<String> {
         match self.config.music.provider.as_str() {
             "navidrome" => self.navidrome_stream_url(song_id),
+            "qq" => self.qq_song_url(song_id).await,
             _ => {
                 let data = self
                     .netease_request(
@@ -433,6 +562,49 @@ impl MusicService {
         }
     }
 
+    /// 播放队列/搜索得到的一首歌。链接按需解析并缓存；缓存链接播放失败时重新解析一次再试。
+    async fn play_item(&self, item: &QueueItem) -> anyhow::Result<()> {
+        let cached = { self.url_cache.lock().await.get(&item.song.id).cloned() };
+        let had_cache = cached.is_some();
+        let url = match cached {
+            Some(url) => url,
+            None => self.resolve_song_url(&item.song).await?,
+        };
+        match self.device.play_url(&url).await {
+            Ok(()) => Ok(()),
+            Err(_) if had_cache => {
+                // 缓存的链接可能已过期，重新取一次再试。
+                self.url_cache.lock().await.remove(&item.song.id);
+                let url = self.resolve_song_url(&item.song).await?;
+                self.device.play_url(&url).await?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn resolve_song_url(&self, song: &Song) -> anyhow::Result<String> {
+        let url = self.song_url(&song.id).await?;
+        self.url_cache
+            .lock()
+            .await
+            .insert(song.id.clone(), url.clone());
+        Ok(url)
+    }
+
+    /// 用给定歌曲替换当前队列并立即播放第一首。
+    async fn start_queue(&self, items: Vec<QueueItem>) -> anyhow::Result<QueueItem> {
+        anyhow::ensure!(!items.is_empty(), "没有可播放的歌曲");
+        {
+            let mut state = self.state.lock().await;
+            state.current = None;
+            state.history.clear();
+            state.queue = items;
+            state.paused = false;
+        }
+        self.play_next_from_queue().await
+    }
+
     async fn play_next_from_queue(&self) -> anyhow::Result<QueueItem> {
         let item = {
             let mut state = self.state.lock().await;
@@ -445,7 +617,7 @@ impl MusicService {
             state.paused = false;
             item
         };
-        self.device.play_url(&item.url).await?;
+        self.play_item(&item).await?;
         Ok(item)
     }
 
@@ -464,7 +636,7 @@ impl MusicService {
             state.paused = false;
             item
         };
-        self.device.play_url(&item.url).await?;
+        self.play_item(&item).await?;
         Ok(item)
     }
 
@@ -514,6 +686,226 @@ impl MusicService {
             .cloned()
             .unwrap_or_default();
         Ok(songs.iter().map(parse_navidrome_song).collect())
+    }
+
+    async fn qq_request(&self, path: &str, params: &[(&str, String)]) -> anyhow::Result<Value> {
+        require_music_enabled(&self.config)?;
+        let base = self.config.music.qq.api_base_url.trim_end_matches('/');
+        let mut url = Url::parse(base)
+            .with_context(|| format!("music.qq.api_base_url 不是合法地址：{base}"))?;
+        url.set_path(path);
+        {
+            let mut pairs = url.query_pairs_mut();
+            for (key, value) in params {
+                pairs.append_pair(key, value);
+            }
+        }
+        let mut request = self
+            .client
+            .get(url)
+            .timeout(timeout_duration(self.config.music.qq.timeout_s));
+        let session = self.config.music.qq.session.trim();
+        if !session.is_empty() {
+            request = request.header("x-qq-session", session);
+        }
+        let response = request.send().await.with_context(|| {
+            format!("无法连接 QQ 音乐服务 {base}，请检查 music.qq.api_base_url")
+        })?;
+        let status = response.status();
+        let body = response.json::<Value>().await.unwrap_or(Value::Null);
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            anyhow::bail!("QQ 音乐登录已失效，请在服务端重新扫码登录");
+        }
+        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::BAD_GATEWAY
+        {
+            let message = body
+                .get("message")
+                .or_else(|| body.get("data").and_then(|data| data.get("message")))
+                .and_then(Value::as_str)
+                .unwrap_or("上游服务返回错误");
+            anyhow::bail!(
+                "QQ 音乐服务请求失败（HTTP {}）：{message}，请稍后再试",
+                status.as_u16()
+            );
+        }
+        if !status.is_success() {
+            anyhow::bail!(
+                "QQ 音乐服务返回异常状态（HTTP {}），请检查服务端日志",
+                status.as_u16()
+            );
+        }
+        if let Some(code) = body.get("code").and_then(Value::as_i64) {
+            if code == 401 {
+                anyhow::bail!("QQ 音乐登录已失效，请在服务端重新扫码登录");
+            }
+            if code != 0 && code != 200 {
+                let message = body
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("请求失败");
+                anyhow::bail!("QQ 音乐服务返回错误 {code}：{message}");
+            }
+        }
+        Ok(body)
+    }
+
+    async fn search_qq(&self, query: &str, limit: usize) -> anyhow::Result<Vec<Song>> {
+        let data = self
+            .qq_request(
+                "/search",
+                &[
+                    ("keyword", query.to_string()),
+                    ("type", "song".to_string()),
+                    ("page", "1".to_string()),
+                    ("limit", limit.clamp(1, 20).to_string()),
+                ],
+            )
+            .await?;
+        let songs = parse_qq_songs(&data, "items");
+        if songs.is_empty() && !query.trim().is_empty() {
+            anyhow::bail!("没有搜到相关歌曲，请换个关键词试试");
+        }
+        Ok(songs)
+    }
+
+    async fn random_qq(&self, limit: usize) -> anyhow::Result<Vec<Song>> {
+        let limit = limit.clamp(1, 100);
+        let data = self
+            .qq_request(
+                "/recommend/toplist",
+                &[("id", "26".to_string()), ("limit", limit.to_string())],
+            )
+            .await?;
+        let mut songs = parse_qq_songs(&data, "songs");
+        if songs.is_empty() {
+            anyhow::bail!("QQ 音乐热歌榜暂时没有可播放的歌曲，请稍后再试");
+        }
+        songs.shuffle(&mut rand::thread_rng());
+        songs.truncate(limit);
+        Ok(songs)
+    }
+
+    async fn qq_song_detail(&self, song_id: &str) -> anyhow::Result<Song> {
+        let data = self
+            .qq_request(&format!("/getSongInfo/{song_id}"), &[])
+            .await?;
+        let track = data
+            .get("response")
+            .and_then(|response| response.get("songinfo"))
+            .and_then(|songinfo| songinfo.get("data"))
+            .and_then(|data| data.get("track_info"));
+        let mut song = track.map(parse_qq_song).unwrap_or_else(|| Song {
+            id: String::new(),
+            name: String::new(),
+            artists: Vec::new(),
+            album: String::new(),
+            duration_ms: None,
+            fee: None,
+        });
+        // 详情只是元数据，缺失时仍可凭 mid 取播放链接。
+        if song.id.is_empty() {
+            song.id = song_id.to_string();
+        }
+        if song.name.is_empty() {
+            song.name = song_id.to_string();
+        }
+        Ok(song)
+    }
+
+    async fn qq_song_url(&self, song_id: &str) -> anyhow::Result<String> {
+        let configured = self.config.music.qq.quality.trim();
+        let configured = if configured.is_empty() {
+            "320"
+        } else {
+            configured
+        };
+        let mut qualities = vec![configured.to_string()];
+        if configured != "128" {
+            // 配置的音质不可用时退到 128K 再试一次。
+            qualities.push("128".to_string());
+        }
+        let mut hint = None;
+        for quality in qualities {
+            let data = self
+                .qq_request(&format!("/getMusicPlay/{song_id}"), &[("quality", quality)])
+                .await?;
+            if let Some(url) = qq_play_url(&data, song_id) {
+                return Ok(url);
+            }
+            if hint.is_none() {
+                hint = qq_play_hint(&data, song_id);
+            }
+        }
+        match hint {
+            Some(hint) => anyhow::bail!("这首歌曲当前无法播放：{hint}，可以换一首试试"),
+            None => anyhow::bail!("这首歌曲暂时无法播放，可能受版权或会员限制，可以换一首试试"),
+        }
+    }
+
+    async fn qq_playlists(&self) -> anyhow::Result<Vec<PlaylistSummary>> {
+        let data = self.qq_request("/user/playlist", &[]).await?;
+        let playlists = data
+            .get("playlist")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let playlists = playlists
+            .iter()
+            .map(parse_qq_playlist)
+            .filter(|playlist| !playlist.id.is_empty())
+            .collect::<Vec<_>>();
+        Ok(playlists)
+    }
+
+    async fn qq_playlist_songs(&self, tid: &str) -> anyhow::Result<Vec<Song>> {
+        // 单页上限 100 首，按需翻页；上限防止异常响应导致无限请求。
+        const PAGE_SIZE: usize = 100;
+        const MAX_SONGS: usize = 500;
+        let mut songs = Vec::new();
+        let mut offset = 0_usize;
+        loop {
+            let data = self
+                .qq_request(
+                    "/user/playlist-detail",
+                    &[
+                        ("tid", tid.to_string()),
+                        ("offset", offset.to_string()),
+                        ("limit", PAGE_SIZE.to_string()),
+                    ],
+                )
+                .await?;
+            let page = parse_qq_songs(&data, "songs");
+            let received = data
+                .get("songs")
+                .and_then(Value::as_array)
+                .map(|items| items.len())
+                .unwrap_or(0);
+            let page_len = page.len();
+            songs.extend(page);
+            let more = data.get("more").and_then(Value::as_bool).unwrap_or(false);
+            let total = data
+                .get("total")
+                .and_then(value_u64)
+                .map(|total| total as usize)
+                .unwrap_or(songs.len());
+            if page_len == 0 || !more || songs.len() >= total || songs.len() >= MAX_SONGS {
+                break;
+            }
+            offset += received.max(page_len);
+        }
+        if songs.is_empty() {
+            anyhow::bail!("这个歌单里没有可播放的歌曲");
+        }
+        Ok(songs)
+    }
+
+    async fn qq_daily_songs(&self) -> anyhow::Result<Vec<Song>> {
+        let data = self.qq_request("/user/daily-songs", &[]).await?;
+        let songs = parse_qq_songs(&data, "songs");
+        if songs.is_empty() {
+            anyhow::bail!("今天的每日推荐暂时没有歌曲，请稍后再试");
+        }
+        Ok(songs)
     }
 
     async fn netease_request(
@@ -669,6 +1061,160 @@ fn split_many(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// QQ 音乐各接口返回的歌曲字段名不完全一致，这里按别名统一读取。
+fn parse_qq_song(item: &Value) -> Song {
+    Song {
+        id: first_text(item, &["mid", "songmid", "songMid"]),
+        name: first_text(item, &["name", "title", "songname", "songName"]),
+        artists: qq_artists(item),
+        album: qq_album(item),
+        duration_ms: first_u64(item, &["interval", "duration"]).map(|value| {
+            // interval 是秒；duration 可能是毫秒，按数值大小粗略区分。
+            if value > 10_000 {
+                value
+            } else {
+                value * 1000
+            }
+        }),
+        fee: item.get("fee").cloned(),
+    }
+}
+
+fn qq_album(item: &Value) -> String {
+    match item.get("album") {
+        Some(Value::String(album)) => album.clone(),
+        Some(album) if album.is_object() => first_text(album, &["name", "title"]),
+        _ => first_text(item, &["albumname", "album_name"]),
+    }
+}
+
+fn qq_artists(item: &Value) -> Vec<String> {
+    let Some(value) = item
+        .get("singer")
+        .or_else(|| item.get("singer_list"))
+        .or_else(|| item.get("singers"))
+    else {
+        return Vec::new();
+    };
+    match value {
+        Value::Array(list) => list
+            .iter()
+            .filter_map(|artist| match artist {
+                Value::String(name) => Some(name.clone()),
+                _ => {
+                    let name = artist.get("name").and_then(Value::as_str)?;
+                    Some(name.to_string())
+                }
+            })
+            .filter(|name| !name.is_empty())
+            .collect(),
+        Value::String(name) if !name.is_empty() => vec![name.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn parse_qq_songs(data: &Value, key: &str) -> Vec<Song> {
+    data.get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(parse_qq_song)
+                .filter(|song| !song.id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_qq_playlist(item: &Value) -> PlaylistSummary {
+    PlaylistSummary {
+        id: first_text(item, &["tid", "disstid", "dissid"]),
+        name: first_text(item, &["dissname", "title", "dirname", "name"]),
+        song_count: first_u64(
+            item,
+            &[
+                "songnum",
+                "song_num",
+                "song_cnt",
+                "songNum",
+                "total_song_num",
+            ],
+        )
+        .unwrap_or(0),
+    }
+}
+
+/// 从 /getMusicPlay 响应中取出播放地址；歌曲 key 缺失时退化为第一条。
+fn qq_play_url(data: &Value, song_mid: &str) -> Option<String> {
+    let play_url = data.get("data")?.get("playUrl")?;
+    if let Some(url) = play_url.get(song_mid).and_then(qq_entry_url) {
+        return Some(url);
+    }
+    play_url.as_object()?.values().find_map(qq_entry_url)
+}
+
+fn qq_entry_url(entry: &Value) -> Option<String> {
+    entry
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(ToString::to_string)
+}
+
+/// 取不到链接时的上游提示，可能是字符串或 `{ message }` 对象。
+fn qq_play_hint(data: &Value, song_mid: &str) -> Option<String> {
+    let play_url = data.get("data")?.get("playUrl")?;
+    let entry = play_url
+        .get(song_mid)
+        .or_else(|| play_url.as_object()?.values().next())?;
+    let restriction = entry.get("restriction")?;
+    let hint = restriction.get("hint")?;
+    match hint {
+        Value::String(message) => Some(message.clone()),
+        _ => hint
+            .get("message")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+    }
+}
+
+fn normalize_playlist_name(name: &str) -> String {
+    name.chars()
+        .filter(|ch| !ch.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn first_text(item: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        let Some(value) = item.get(*key) else {
+            continue;
+        };
+        if value.is_null() {
+            continue;
+        }
+        let text = value_string(value);
+        if !text.trim().is_empty() && text != "null" {
+            return text;
+        }
+    }
+    String::new()
+}
+
+fn first_u64(item: &Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|key| item.get(*key).and_then(value_u64))
+}
+
+fn value_u64(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_str()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+    })
+}
+
 fn parse_netease_song(item: &Value) -> Song {
     Song {
         id: value_string(&item["id"]),
@@ -755,4 +1301,157 @@ fn subsonic_token(password: &str) -> (String, String) {
         .collect::<String>();
     let token = format!("{:x}", md5::compute(format!("{password}{salt}")));
     (salt, token)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{
+        normalize_playlist_name, parse_qq_playlist, parse_qq_songs, qq_play_hint, qq_play_url,
+    };
+
+    #[test]
+    fn parses_qq_search_response() {
+        let data = json!({
+            "code": 200,
+            "type": "song",
+            "page": 1,
+            "total": 2,
+            "more": false,
+            "items": [
+                {
+                    "mid": "001abc",
+                    "name": "晴天",
+                    "singer": [{"mid": "002", "name": "周杰伦"}],
+                    "album": {"mid": "003", "name": "叶惠美"},
+                    "interval": 269,
+                    "fee": 1
+                },
+                {
+                    "songmid": "004def",
+                    "title": "夜曲",
+                    "singer": "周杰伦",
+                    "album": "十一月的萧邦",
+                    "duration": 227
+                }
+            ]
+        });
+        let songs = parse_qq_songs(&data, "items");
+        assert_eq!(songs.len(), 2);
+        assert_eq!(songs[0].id, "001abc");
+        assert_eq!(songs[0].name, "晴天");
+        assert_eq!(songs[0].artists, ["周杰伦"]);
+        assert_eq!(songs[0].album, "叶惠美");
+        assert_eq!(songs[0].duration_ms, Some(269_000));
+        assert_eq!(songs[0].fee, Some(json!(1)));
+        assert_eq!(songs[1].id, "004def");
+        assert_eq!(songs[1].name, "夜曲");
+        assert_eq!(songs[1].artists, ["周杰伦"]);
+        assert_eq!(songs[1].album, "十一月的萧邦");
+        assert_eq!(songs[1].duration_ms, Some(227_000));
+    }
+
+    #[test]
+    fn parses_qq_play_url_when_available() {
+        let data = json!({
+            "data": {
+                "playUrl": {
+                    "001abc": {
+                        "url": "https://dl.stream.qqmusic.qq.com/001abc.mp3",
+                        "error": false,
+                        "source": {"kind": "full", "protocol": "android-vkey"}
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            qq_play_url(&data, "001abc").as_deref(),
+            Some("https://dl.stream.qqmusic.qq.com/001abc.mp3")
+        );
+        assert!(qq_play_hint(&data, "001abc").is_none());
+    }
+
+    #[test]
+    fn reports_qq_play_hint_when_url_is_empty() {
+        let data = json!({
+            "data": {
+                "playUrl": {
+                    "001abc": {
+                        "url": "",
+                        "error": "暂无播放链接",
+                        "restriction": {
+                            "key": "url_unavailable",
+                            "hint": {
+                                "key": "playback.reason-unconfirmed",
+                                "message": "This song can't be played right now."
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        assert!(qq_play_url(&data, "001abc").is_none());
+        assert_eq!(
+            qq_play_hint(&data, "001abc").as_deref(),
+            Some("This song can't be played right now.")
+        );
+    }
+
+    #[test]
+    fn parses_qq_user_playlists() {
+        let data = json!({
+            "code": 200,
+            "playlist": [
+                {"tid": 70001, "dirId": 10, "dissname": "通勤歌单", "songnum": 42},
+                {"tid": "70002", "title": "收藏的歌单", "song_cnt": 7}
+            ],
+            "total": 2,
+            "more": false
+        });
+        let playlists = data["playlist"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(parse_qq_playlist)
+            .collect::<Vec<_>>();
+        assert_eq!(playlists.len(), 2);
+        assert_eq!(playlists[0].id, "70001");
+        assert_eq!(playlists[0].name, "通勤歌单");
+        assert_eq!(playlists[0].song_count, 42);
+        assert_eq!(playlists[1].id, "70002");
+        assert_eq!(playlists[1].name, "收藏的歌单");
+        assert_eq!(playlists[1].song_count, 7);
+    }
+
+    #[test]
+    fn parses_qq_playlist_detail_songs() {
+        let data = json!({
+            "code": 200,
+            "songs": [
+                {
+                    "mid": "song-a",
+                    "name": "歌 A",
+                    "singer": [{"name": "歌手一"}, {"name": "歌手二"}],
+                    "album": {"name": "专辑"},
+                    "interval": 180
+                }
+            ],
+            "total": 1,
+            "more": false
+        });
+        let songs = parse_qq_songs(&data, "songs");
+        assert_eq!(songs.len(), 1);
+        assert_eq!(songs[0].id, "song-a");
+        assert_eq!(songs[0].name, "歌 A");
+        assert_eq!(songs[0].artists, ["歌手一", "歌手二"]);
+        assert_eq!(songs[0].album, "专辑");
+        assert_eq!(songs[0].duration_ms, Some(180_000));
+    }
+
+    #[test]
+    fn normalizes_playlist_names_for_matching() {
+        assert_eq!(normalize_playlist_name(" My Playlist "), "myplaylist");
+        assert_eq!(normalize_playlist_name("通勤 歌单"), "通勤歌单");
+    }
 }

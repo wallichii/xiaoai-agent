@@ -1019,6 +1019,46 @@ music_tool!(
     |music: Arc<MusicService>, _args: EmptyArgs| async move { music.status().await }
 );
 
+music_tool!(
+    ListMusicPlaylists,
+    EmptyArgs,
+    "list_music_playlists",
+    "列出当前 QQ 音乐账号的歌单，返回歌单 id、名称和歌曲数。id 就是歌单的 tid，播放歌单时必须把它传给 play_music_playlist 的 id 参数。仅在 music.provider 为 qq 时可用。",
+    json!({}),
+    |music: Arc<MusicService>, _args: EmptyArgs| async move { music.list_playlists().await }
+);
+
+#[derive(Debug, Deserialize)]
+pub struct PlayMusicPlaylistArgs {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    id: String,
+}
+
+music_tool!(
+    PlayMusicPlaylist,
+    PlayMusicPlaylistArgs,
+    "play_music_playlist",
+    "播放 QQ 音乐里的一个歌单，替换当前队列并立即开始播放。优先传 list_music_playlists 返回的 id（tid）；用户只报了歌单名时才传 name 做模糊匹配。如果返回 candidates，说明匹配到多个歌单，必须先问用户选哪一个，不能自行猜测。仅在 music.provider 为 qq 时可用。",
+    json!({
+        "name": {"type": "string"},
+        "id": {"type": "string"}
+    }),
+    |music: Arc<MusicService>, args: PlayMusicPlaylistArgs| async move {
+        music.play_playlist(&args.name, &args.id).await
+    }
+);
+
+music_tool!(
+    PlayDailyMusic,
+    EmptyArgs,
+    "play_daily_music",
+    "播放 QQ 音乐的每日推荐（每天 30 首），替换当前队列并立即开始播放。仅在 music.provider 为 qq 时可用。",
+    json!({}),
+    |music: Arc<MusicService>, _args: EmptyArgs| async move { music.play_daily().await }
+);
+
 #[allow(dead_code)]
 #[derive(Debug, Serialize)]
 struct ToolOutput(Value);
