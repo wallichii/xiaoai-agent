@@ -451,6 +451,9 @@ pub struct AlarmArgs {
     volume: Option<u64>,
     #[serde(default)]
     id: Option<String>,
+    /// 倒计时总秒数。设备 alarmd 用 type=timer 存倒计时，和闹钟是两套列表。
+    #[serde(default)]
+    seconds: Option<u64>,
 }
 
 /// 与设备 alarmd 的 circle 枚举一一对应（取自 alarmd 二进制字符串）。
@@ -484,6 +487,12 @@ fn alarm_circle_value(repeat: &str) -> Option<i64> {
 fn format_alarm_time(ts: i64, tz: &Tz) -> String {
     chrono::DateTime::from_timestamp(ts, 0)
         .map(|dt| dt.with_timezone(tz).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+fn format_clock(ts: i64, tz: &Tz) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|dt| dt.with_timezone(tz).format("%H:%M:%S").to_string())
         .unwrap_or_default()
 }
 
@@ -557,6 +566,38 @@ async fn alarm_ubus(method: &str, payload: &Value) -> Result<Value, ToolCallErro
     Ok(value)
 }
 
+/// query 在列表为空时返回 code=1002（不是错误），统一折算成空列表。
+/// type=alarm 返回闹钟，type=timer 返回倒计时。
+async fn alarm_query_list(kind: &str) -> Result<Vec<Value>, ToolCallError> {
+    let payload = serde_json::to_string(&json!({ "type": kind }))
+        .map_err(|e| ToolCallError(format!("序列化参数失败: {e}")))?;
+    let output = Command::new("/bin/ubus")
+        .args(["call", "alarm", "query", &payload])
+        .output()
+        .await
+        .map_err(|e| ToolCallError(format!("执行 ubus 失败: {e}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: Value = serde_json::from_str(stdout.trim())
+        .map_err(|_| ToolCallError(format!("ubus 输出无法解析: {}", stdout.trim())))?;
+    let code = value.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code == 1002 {
+        return Ok(Vec::new());
+    }
+    if code != 0 {
+        return Err(ToolCallError(format!("alarm 服务返回 code={code}")));
+    }
+    let info = match value.get("info") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+        Some(other) => other.clone(),
+        None => Value::Null,
+    };
+    Ok(info
+        .get(kind)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default())
+}
+
 /// create 的返回形如 {"info": "{\"baby_course\":{\"id\":\"...\"}}"，info 是二次序列化的 JSON。
 fn extract_alarm_id(value: &Value) -> Option<String> {
     fn find_id(v: &Value) -> Option<String> {
@@ -586,17 +627,20 @@ impl Tool for ManageAlarm {
     async fn definition(&self, _: String) -> ToolDefinition {
         definition(
             Self::NAME,
-            "管理音箱本地闹钟（会真实响铃）。action=create 设置闹钟：time 支持 \"HH:MM\"、\
-             \"YYYY-MM-DD HH:MM\" 或 Unix 秒级时间戳；repeat 可选 once(默认，一次性)/\
+            "管理音箱本地闹钟和倒计时（都会真实响铃）。action=create 设置闹钟：time 支持 \
+             \"HH:MM\"、\"YYYY-MM-DD HH:MM\" 或 Unix 秒级时间戳；repeat 可选 once(默认，一次性)/\
              everyday(每天)/workday(工作日)/mon_fri(周一至周五)/weekend(周末)/holiday(节假日)；\
-             label 是闹钟备注；volume 音量 0-100，默认 30。\"X分钟后\"等相对时间先调用 \
-             get_current_time 算出绝对时间。action=query 查询现有闹钟并返回 id。\
-             action=delete/open/close 按 id 操作，id 必须来自 query 结果，\
-             不要删除或关闭用户没提到的闹钟。只有返回 code 0 才算成功，失败要如实告知。",
+             label 是备注；volume 音量 0-100，默认 30。\
+             action=countdown 设置倒计时：seconds 是总秒数，用户说\"10分钟后提醒我\"就传 600；\
+             需要当前时间时调用 get_current_time，不要自己算绝对时间。\
+             action=query 列出闹钟和倒计时并返回 id。action=delete 按 id 取消（闹钟和倒计时都可）；\
+             action=open/close 只用于开关闹钟。id 必须来自 query 结果，\
+             不要删除或关闭用户没提到的条目。只有返回 code 0 才算成功，失败要如实告知。",
             json!({
-                "action": {"type": "string", "enum": ["create", "query", "delete", "open", "close"]},
+                "action": {"type": "string", "enum": ["create", "countdown", "query", "delete", "open", "close"]},
                 "time": {"type": ["string", "null"]},
                 "repeat": {"type": ["string", "null"], "enum": ["once", "everyday", "workday", "mon_fri", "weekend", "holiday"]},
+                "seconds": {"type": ["integer", "null"], "description": "倒计时总秒数，1-86400"},
                 "label": {"type": ["string", "null"]},
                 "volume": {"type": ["integer", "null"]},
                 "id": {"type": ["string", "null"]}
@@ -647,19 +691,40 @@ impl Tool for ManageAlarm {
                     "repeat": repeat,
                 })))
             }
+            "countdown" => {
+                let seconds = args.seconds.ok_or_else(|| {
+                    ToolCallError("countdown 需要 seconds 参数（倒计时总秒数）".into())
+                })?;
+                if seconds == 0 || seconds > 86_400 {
+                    return Err(ToolCallError(
+                        "countdown 的 seconds 必须在 1-86400 秒之间".into(),
+                    ));
+                }
+                let timestamp = now.timestamp() + seconds as i64;
+                let payload = json!({
+                    "type": "timer",
+                    "timestamp": timestamp,
+                    "circle": 0,
+                    "volume": args.volume.unwrap_or(30),
+                    "event": args.label.clone().unwrap_or_default(),
+                    "extra": "",
+                    "behavior": "",
+                    "ringtone_query": "",
+                    "ringtone_type": "",
+                    "display_txt": "",
+                    "time_reminder": "",
+                });
+                let value = alarm_ubus("create", &payload).await?;
+                Ok(as_json_text(json!({
+                    "code": 0,
+                    "id": extract_alarm_id(&value),
+                    "seconds": seconds,
+                    "ends_at": format_clock(timestamp, &tz),
+                })))
+            }
             "query" => {
-                let value = alarm_ubus("query", &json!({"type": "alarm"})).await?;
-                let info = match value.get("info") {
-                    Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
-                    Some(other) => other.clone(),
-                    None => Value::Null,
-                };
-                let list = info
-                    .get("alarm")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                let alarms: Vec<Value> = list
+                let alarms: Vec<Value> = alarm_query_list("alarm")
+                    .await?
                     .iter()
                     .map(|a| {
                         json!({
@@ -677,7 +742,26 @@ impl Tool for ManageAlarm {
                         })
                     })
                     .collect();
-                Ok(as_json_text(json!({ "count": alarms.len(), "alarms": alarms })))
+                let timers: Vec<Value> = alarm_query_list("timer")
+                    .await?
+                    .iter()
+                    .map(|t| {
+                        let ts = t.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
+                        json!({
+                            "id": t.get("id").cloned().unwrap_or(Value::Null),
+                            "ends_at": format_clock(ts, &tz),
+                            "remaining_s": (ts - now.timestamp()).max(0),
+                            "label": t.get("event").cloned().unwrap_or(json!("")),
+                            "volume": t.get("volume").cloned().unwrap_or(Value::Null),
+                        })
+                    })
+                    .collect();
+                Ok(as_json_text(json!({
+                    "alarm_count": alarms.len(),
+                    "alarms": alarms,
+                    "timer_count": timers.len(),
+                    "timers": timers,
+                })))
             }
             action @ ("delete" | "open" | "close") => {
                 let id = args
@@ -686,17 +770,35 @@ impl Tool for ManageAlarm {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| {
-                        ToolCallError(format!("{action} 需要 id，先用 query 获取闹钟 id"))
+                        ToolCallError(format!("{action} 需要 id，先用 query 获取 id"))
                     })?;
-                let value = alarm_ubus(action, &json!({"type": "alarm", "id": id})).await?;
+                // 闹钟和倒计时存在不同 type 下：delete 先按 id 找到归属，
+                // open/close 只对闹钟有意义。
+                let kind = if action == "delete" {
+                    let mut found = "alarm";
+                    for candidate in ["alarm", "timer"] {
+                        let matched = alarm_query_list(candidate).await?.iter().any(|item| {
+                            item.get("id").and_then(Value::as_str) == Some(id)
+                        });
+                        if matched {
+                            found = candidate;
+                            break;
+                        }
+                    }
+                    found
+                } else {
+                    "alarm"
+                };
+                let value = alarm_ubus(action, &json!({"type": kind, "id": id})).await?;
                 Ok(as_json_text(json!({
                     "code": value.get("code").cloned().unwrap_or(json!(0)),
                     "action": action,
+                    "kind": kind,
                     "id": id,
                 })))
             }
             other => Err(ToolCallError(format!(
-                "未知 action \"{other}\"，可用 create/query/delete/open/close"
+                "未知 action \"{other}\"，可用 create/countdown/query/delete/open/close"
             ))),
         }
     }

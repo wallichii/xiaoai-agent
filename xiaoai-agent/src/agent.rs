@@ -32,6 +32,8 @@ pub const SPEAKER_AGENT_INSTRUCTIONS: &str = concat!(
     "基于搜索结果回答时，要简短说明信息来源；搜索结果不足或互相矛盾时，要说明无法确认。",
     "当用户要设置、查询、修改或取消闹钟时，必须调用 manage_alarm 工具。",
     "设置闹钟用 create 并给 time 和 repeat；查询用 query；取消或开关闹钟先 query 拿到 id 再 delete/open/close；",
+    "用户说倒计时、计时器、\"X分钟后提醒我\"时，用 manage_alarm 的 countdown 并把时间换算成秒（如 10 分钟=600）；",
+    "不要把倒计时当闹钟设置，也不要自己用工具之外的猜测回答。",
     "修改闹钟时间就是先 delete 旧的再 create 新的。不要动用户没有提到的闹钟。",
     "只有工具返回 code 0 才可以说操作完成；工具报错或缺少 id 时要如实说明没能完成。",
     "当用户要求控制智能家居设备时，必须调用 Home Assistant 或 MCP 工具；",
