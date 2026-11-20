@@ -13,6 +13,10 @@ const VOICE_START_BLOCKS: u32 = 3;
 const NOISE_WINDOW: usize = 50;
 /// 自适应阈值 = 噪声中位数 × 该系数，且不低于配置的固定阈值。
 const NOISE_THRESHOLD_RATIO: f64 = 3.0;
+/// 唤醒保护期内的语音判定门限（实际取其与固定 threshold 的较大者）。
+/// 原生应答音电平固定，实测 RMS≈0.05；真实人声 RMS 普遍 ≥0.1。
+/// 0.07 拦住应答音，同时放行"小爱同学"之后立刻连读的用户问题。
+const GUARD_VOICE_TRIGGER: f64 = 0.07;
 
 pub enum SpeechEvent {
     SpeechStart(Vec<u8>),
@@ -42,10 +46,12 @@ pub struct SpeechCollector {
     noise_levels: Vec<f64>,
     /// 连续超过阈值的帧数。用于触发防抖：单帧瞬态噪声不再直接判为语音。
     voice_run_blocks: u32,
-    /// 唤醒保护期截止时刻。期间音频直接丢弃，不计入噪声地板也不参与判定。
+    /// 唤醒保护期截止时刻。期间低电平音频（原生应答音）被丢弃且不进噪声地板，
+    /// 高电平的人声正常触发语音判定。
     block_ms: u64,
     wake_guard_until: Option<Instant>,
     wake_guard_discarded: u64,
+    wake_guard_voice: u64,
     last_completed: Option<Instant>,
     last_level_log: Instant,
 }
@@ -80,6 +86,7 @@ impl SpeechCollector {
             wake_guard_until: (config.wake_guard_ms > 0)
                 .then(|| Instant::now() + Duration::from_millis(config.wake_guard_ms)),
             wake_guard_discarded: 0,
+            wake_guard_voice: 0,
             last_completed: None,
             last_level_log: Instant::now(),
         }
@@ -112,21 +119,6 @@ impl SpeechCollector {
     }
 
     fn push_block(&mut self, mut block: Vec<u8>) -> Vec<SpeechEvent> {
-        // 唤醒保护期按挂钟时间计算，而不是按音频内容扣减：唤醒瞬间 socket 里
-        // 可能积压着上一轮的麦克风数据和原生应答音，按内容扣减会被积压瞬间耗尽，
-        // 应答音尾巴就会被当成用户说话（empty ASR）。按时间计算时，积压在突发
-        // 读取中连同窗口内的实时音频一起被丢弃。
-        if let Some(deadline) = self.wake_guard_until {
-            if Instant::now() < deadline {
-                self.wake_guard_discarded += 1;
-                return Vec::new();
-            }
-            self.wake_guard_until = None;
-            info!(
-                "CAPTURE_WAKE_GUARD end discarded_blocks={}",
-                self.wake_guard_discarded
-            );
-        }
         if let Some(last_completed) = self.last_completed {
             if !self.in_speech && last_completed.elapsed() < self.cooldown {
                 return Vec::new();
@@ -139,9 +131,37 @@ impl SpeechCollector {
             self.last_level_log = Instant::now();
         }
 
+        // 唤醒保护期按挂钟时间计算（自 collector 构造起算，涵盖 capture 启动前
+        // 积压在 socket 里的音频）。窗口内不再整块丢弃：按能量门限把原生应答音
+        // （RMS≈0.05）挡在触发之外，同时让人声——尤其是喊完"小爱同学"立刻
+        // 连读的问题——正常触发，否则整句会被时间窗口吞掉（empty ASR / 超时）。
+        let mut in_guard = false;
+        if let Some(deadline) = self.wake_guard_until {
+            if Instant::now() < deadline {
+                in_guard = true;
+            } else {
+                self.wake_guard_until = None;
+                info!(
+                    "CAPTURE_WAKE_GUARD end discarded_blocks={} voice_blocks={}",
+                    self.wake_guard_discarded, self.wake_guard_voice
+                );
+            }
+        }
+
         let block_ms =
             (block.len() as u64 * 1000) / (self.sample_rate as u64 * BYTES_PER_SAMPLE as u64);
-        let is_voice = level >= self.effective_threshold();
+        let is_voice = if in_guard && !self.in_speech {
+            if level >= GUARD_VOICE_TRIGGER.max(self.threshold) {
+                self.wake_guard_voice += 1;
+                true
+            } else {
+                // 应答音与环境噪声：丢弃且不进噪声地板，避免污染自适应阈值。
+                self.wake_guard_discarded += 1;
+                return Vec::new();
+            }
+        } else {
+            level >= self.effective_threshold()
+        };
 
         if !self.in_speech {
             if is_voice {
@@ -310,20 +330,21 @@ mod tests {
     }
 
     #[test]
-    fn wake_guard_discards_backlog_burst_within_window() {
+    fn wake_guard_blocks_chime_but_passes_real_speech() {
         let mut config = test_config();
-        config.wake_guard_ms = 150;
+        // 与生产一致的低固定阈值，让应答音电平足以越过 threshold，只有 guard
+        // 的能量门限能拦住它。
+        config.threshold = 0.015;
+        config.wake_guard_ms = 5_000;
         let mut collector = SpeechCollector::new(&config);
 
-        // 模拟唤醒瞬间 socket 积压：内容时长超过保护期的音频在窗口内一次性到达，
-        // 必须全部丢弃。按音频内容扣减的旧实现会在这里耗尽额度，让应答音尾巴
-        // 触发 speech_start（表现为 empty ASR 空转一轮）。
-        for _ in 0..5 {
-            assert!(collector.push(&pcm_block(10_000)).is_empty());
+        // 保护期内到达的应答音（RMS≈0.05）：既不触发，也不进噪声地板。
+        for _ in 0..10 {
+            assert!(collector.push(&pcm_block(1_700)).is_empty());
         }
 
-        std::thread::sleep(Duration::from_millis(200));
-
+        // 真实人声（RMS≈0.3）即使整句都发生在保护期内，也必须正常触发：
+        // 按时间一刀切的实现会在这里把整句吞掉（empty ASR / 超时）。
         assert!(collector.push(&pcm_block(10_000)).is_empty());
         assert!(collector.push(&pcm_block(10_000)).is_empty());
         let events = collector.push(&pcm_block(10_000));
