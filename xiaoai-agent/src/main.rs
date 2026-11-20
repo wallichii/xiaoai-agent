@@ -60,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    tune_vm_for_low_memory();
     let config = Arc::new(
         AppConfig::load(&cli.config)
             .with_context(|| format!("failed to load config {}", cli.config.display()))?,
@@ -212,6 +213,26 @@ async fn reject_orphaned_turn(mut turn: SpeechTurn, speech: &SpeechHandle) {
     let turn_id = turn.id();
     let _ = turn.stop_capture().await;
     let _ = speech.finish_dialog(turn_id).await;
+}
+
+/// 低内存设备的 VM 水位调参。
+///
+/// 内核默认 min_free_kbytes 只有 1.3MB，任何进程 fork 需要 16KB 连续页时，
+/// 内核都可能直接判 all_unreclaimable 并触发 OOM（实测 43 小时 27 次，
+/// 每次都挑 RSS 最大的 mipns）。把水位抬到 4MB 让 kswapd 提前回收，
+/// 保住连续空闲页，从源头减少 OOM。只写 /proc，不动 NAND。
+fn tune_vm_for_low_memory() {
+    const TARGET: &str = "4096";
+    let path = "/proc/sys/vm/min_free_kbytes";
+    let current = std::fs::read_to_string(path).unwrap_or_default();
+    let current = current.trim().to_string();
+    if current == TARGET {
+        return;
+    }
+    match std::fs::write(path, TARGET) {
+        Ok(()) => info!(from = %current, to = TARGET, "raised vm.min_free_kbytes"),
+        Err(err) => warn!(%err, "failed to raise vm.min_free_kbytes"),
+    }
 }
 
 /// 让原生语音前端免疫 OOM。
