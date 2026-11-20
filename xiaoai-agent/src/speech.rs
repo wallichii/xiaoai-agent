@@ -512,17 +512,31 @@ async fn send_downward(
         varint_field(1, SPEECH_TYPE_DOWNWARD),
         bytes_field(3, &message(downward)),
     ]);
-    let written = socket
-        .send_to(&speech, peer)
-        .await
-        .with_context(|| format!("send speech response to {}", peer.display()))?;
-    if written != speech.len() {
-        bail!(
-            "short speech datagram write: wrote {written}, wanted {}",
-            speech.len()
-        );
+    // mipns 可能因 OOM 或看门狗短暂重启（实测约 5s 内重新注册）。UDP 发送失败
+    // 意味着数据报未投递，安全重试；单次失败就放弃会把整轮应答丢掉。
+    let mut last_err = None;
+    for attempt in 0..8 {
+        match socket.send_to(&speech, peer).await {
+            Ok(written) => {
+                if written != speech.len() {
+                    bail!(
+                        "short speech datagram write: wrote {written}, wanted {}",
+                        speech.len()
+                    );
+                }
+                return Ok(());
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 7 {
+                    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+                }
+            }
+        }
     }
-    Ok(())
+    let err = last_err.expect("retry loop sets last_err");
+    Err(anyhow::Error::new(err)
+        .context(format!("send speech response to {}", peer.display())))
 }
 
 fn make_dialog_id() -> String {
