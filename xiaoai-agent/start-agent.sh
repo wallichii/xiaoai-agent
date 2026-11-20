@@ -5,10 +5,11 @@ set -u
 AGENT_HOME=${XIAOAI_AGENT_HOME:-/data/open-xiaoai}
 # 可选：从本地 env.sh 注入密钥，agent.yaml 里只写 ${VAR} 占位符。
 [ -f "$AGENT_HOME/env.sh" ] && . "$AGENT_HOME/env.sh"
-AGENT_BIN=${XIAOAI_AGENT_BIN:-$AGENT_HOME/xiaoai-agent}
-AGENT_CONFIG=${XIAOAI_AGENT_CONFIG:-$AGENT_HOME/agent.yaml}
-# 日志放 /tmp，避免落在 NAND 的 /data 上。
+# 日志和运行时文件放 /tmp，避免落在 NAND 的 /data 上。
 RUNTIME_DIR=${XIAOAI_RUNTIME_DIR:-/tmp/xiaoai-agent}
+AGENT_BIN=${XIAOAI_AGENT_BIN:-$RUNTIME_DIR/xiaoai-agent}
+AGENT_IMAGE=${XIAOAI_AGENT_IMAGE:-$AGENT_HOME/xiaoai-agent.gz}
+AGENT_CONFIG=${XIAOAI_AGENT_CONFIG:-$AGENT_HOME/agent.yaml}
 AGENT_LOG=${XIAOAI_AGENT_LOG:-$RUNTIME_DIR/xiaoai-agent.log}
 PID_FILE=$RUNTIME_DIR/xiaoai-agent.pid
 WATCHDOG_PID_FILE=$RUNTIME_DIR/watchdog.pid
@@ -118,22 +119,38 @@ stop_mico() {
 }
 
 wait_for_pcm_frontend() {
-    i=0
-    while [ "$i" -lt "$START_TIMEOUT" ]; do
-        pids=$(pns_pids)
-        if [ -n "$pids" ]; then
-            for pid in $pids; do
-                if tr '\000' ' ' <"/proc/$pid/cmdline" | grep -q 'opus32'; then
-                    fail "pns started an Opus frontend instead of PCM"
-                    return 1
-                fi
-            done
-            return 0
+    attempt=0
+    while :; do
+        i=0
+        opus_pid=
+        while [ "$i" -lt "$START_TIMEOUT" ]; do
+            pids=$(pns_pids)
+            if [ -n "$pids" ]; then
+                for pid in $pids; do
+                    if tr '\000' ' ' <"/proc/$pid/cmdline" | grep -q 'opus32'; then
+                        opus_pid=$pid
+                    fi
+                done
+                [ -z "$opus_pid" ] && return 0
+                break
+            fi
+            sleep 1
+            i=$((i + 1))
+        done
+        if [ -z "$opus_pid" ]; then
+            fail "pns did not start a speech frontend after ${START_TIMEOUT}s"
+            return 1
         fi
-        sleep 1
-        i=$((i + 1))
+        # 原生实例偶尔会抢在补丁生效前被 procd 拉起一次，直接重启 pns 重新注册即可。
+        if [ "$attempt" -ge 2 ]; then
+            fail "pns started an Opus frontend instead of PCM"
+            return 1
+        fi
+        attempt=$((attempt + 1))
+        log "pns came up with Opus (pid $opus_pid); restarting it with the PCM override"
+        stop_pns || true
+        "$PNS_INIT" start >/dev/null 2>&1 || true
     done
-    fail "pns did not start a speech frontend after ${START_TIMEOUT}s"
 }
 
 wait_for_native_services() {
@@ -357,6 +374,20 @@ release_lock() {
     rmdir "$LOCK_DIR" 2>/dev/null || true
 }
 
+# /data 只有 13MB 可用空间，放不下 7.4MB 的未压缩二进制。固件里保存 gzip 镜像，
+# 启动时展开到 /tmp（tmpfs）再执行，避免 NAND 写满导致上传被截断。
+expand_agent_image() {
+    [ -f "$AGENT_IMAGE" ] || return 0
+    if [ -x "$AGENT_BIN" ] && [ "$AGENT_BIN" -nt "$AGENT_IMAGE" ]; then
+        return 0
+    fi
+    log "expanding $(basename "$AGENT_IMAGE") to $AGENT_BIN"
+    mkdir -p "$(dirname "$AGENT_BIN")"
+    gunzip -c "$AGENT_IMAGE" >"$AGENT_BIN.tmp" || return 1
+    chmod +x "$AGENT_BIN.tmp" || return 1
+    mv "$AGENT_BIN.tmp" "$AGENT_BIN"
+}
+
 start_agent() {
     acquire_lock || return 1
     if pid_is_running && pns_is_overlaid && speech_is_protected; then
@@ -365,6 +396,7 @@ start_agent() {
     fi
     rm -f "$PID_FILE"
 
+    expand_agent_image || fail "failed to expand the agent image: $AGENT_IMAGE" || return 1
     [ -x "$AGENT_BIN" ] || fail "agent binary is not executable: $AGENT_BIN" || return 1
     [ -r "$AGENT_CONFIG" ] || fail "agent config is not readable: $AGENT_CONFIG" || return 1
     [ -x "$PNS_INIT" ] || fail "pns init script is not executable: $PNS_INIT" || return 1

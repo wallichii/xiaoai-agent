@@ -307,13 +307,20 @@ async fn handle_upward(
                     .ok();
                 return Ok(());
             }
-            if let Some(stream) = state.current.take() {
-                let _ = stream.input_tx.try_send(SpeechInput::Cancelled);
+            // mipns 会在同一轮对话中重复发 register（例如 TTS 播放重新占用音频设备
+            // 后拿回麦克风）。若此时清空当前轮次，正在采集的流会被取消，轮末的
+            // finish 命令也会因 turn id 丢失而报 stale command。同一条链路上的重复
+            // 注册按心跳处理，只回应注册响应。
+            let same_peer = state.peer.as_deref() == Some(peer);
+            if !(same_peer && state.last_turn_id.is_some()) {
+                if let Some(stream) = state.current.take() {
+                    let _ = stream.input_tx.try_send(SpeechInput::Cancelled);
+                }
+                state.peer = Some(peer.to_path_buf());
+                state.last_turn_id = None;
+                state.dialog_id = None;
+                state.chat_count = 0;
             }
-            state.peer = Some(peer.to_path_buf());
-            state.last_turn_id = None;
-            state.dialog_id = None;
-            state.chat_count = 0;
             send_downward(socket, peer, DOWN_REGISTER_RESPONSE, None, None).await?;
             send_downward(socket, peer, DOWN_ENABLE_VOICE_WAKEUP, None, None).await?;
             info!(
