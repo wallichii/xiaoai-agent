@@ -42,9 +42,10 @@ pub struct SpeechCollector {
     noise_levels: Vec<f64>,
     /// 连续超过阈值的帧数。用于触发防抖：单帧瞬态噪声不再直接判为语音。
     voice_run_blocks: u32,
-    /// 唤醒保护期剩余时长。期间音频直接丢弃，不计入噪声地板也不参与判定。
+    /// 唤醒保护期截止时刻。期间音频直接丢弃，不计入噪声地板也不参与判定。
     block_ms: u64,
-    wake_guard_ms_left: u64,
+    wake_guard_until: Option<Instant>,
+    wake_guard_discarded: u64,
     last_completed: Option<Instant>,
     last_level_log: Instant,
 }
@@ -76,7 +77,9 @@ impl SpeechCollector {
             noise_levels: Vec::new(),
             voice_run_blocks: 0,
             block_ms,
-            wake_guard_ms_left: config.wake_guard_ms,
+            wake_guard_until: (config.wake_guard_ms > 0)
+                .then(|| Instant::now() + Duration::from_millis(config.wake_guard_ms)),
+            wake_guard_discarded: 0,
             last_completed: None,
             last_level_log: Instant::now(),
         }
@@ -109,10 +112,20 @@ impl SpeechCollector {
     }
 
     fn push_block(&mut self, mut block: Vec<u8>) -> Vec<SpeechEvent> {
-        // 唤醒保护期：直接丢弃音频，避免应答音与 socket 积压被当成用户说话。
-        if self.wake_guard_ms_left > 0 {
-            self.wake_guard_ms_left = self.wake_guard_ms_left.saturating_sub(self.block_ms);
-            return Vec::new();
+        // 唤醒保护期按挂钟时间计算，而不是按音频内容扣减：唤醒瞬间 socket 里
+        // 可能积压着上一轮的麦克风数据和原生应答音，按内容扣减会被积压瞬间耗尽，
+        // 应答音尾巴就会被当成用户说话（empty ASR）。按时间计算时，积压在突发
+        // 读取中连同窗口内的实时音频一起被丢弃。
+        if let Some(deadline) = self.wake_guard_until {
+            if Instant::now() < deadline {
+                self.wake_guard_discarded += 1;
+                return Vec::new();
+            }
+            self.wake_guard_until = None;
+            info!(
+                "CAPTURE_WAKE_GUARD end discarded_blocks={}",
+                self.wake_guard_discarded
+            );
         }
         if let Some(last_completed) = self.last_completed {
             if !self.in_speech && last_completed.elapsed() < self.cooldown {
@@ -294,6 +307,27 @@ mod tests {
 
     fn pcm_block(sample: i16) -> Vec<u8> {
         (0..100).flat_map(|_| sample.to_le_bytes()).collect()
+    }
+
+    #[test]
+    fn wake_guard_discards_backlog_burst_within_window() {
+        let mut config = test_config();
+        config.wake_guard_ms = 150;
+        let mut collector = SpeechCollector::new(&config);
+
+        // 模拟唤醒瞬间 socket 积压：内容时长超过保护期的音频在窗口内一次性到达，
+        // 必须全部丢弃。按音频内容扣减的旧实现会在这里耗尽额度，让应答音尾巴
+        // 触发 speech_start（表现为 empty ASR 空转一轮）。
+        for _ in 0..5 {
+            assert!(collector.push(&pcm_block(10_000)).is_empty());
+        }
+
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert!(collector.push(&pcm_block(10_000)).is_empty());
+        assert!(collector.push(&pcm_block(10_000)).is_empty());
+        let events = collector.push(&pcm_block(10_000));
+        assert!(matches!(events.as_slice(), [SpeechEvent::SpeechStart(_)]));
     }
 
     #[test]
