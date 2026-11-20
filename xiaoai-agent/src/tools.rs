@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use chrono::Datelike;
+use chrono::{Datelike, TimeZone};
 use chrono_tz::Tz;
 use rig_core::completion::ToolDefinition;
 use rig_core::tool::Tool;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use crate::agent::AgentControl;
@@ -425,6 +426,282 @@ impl Tool for EndConversation {
     }
 }
 
+#[derive(Clone)]
+pub struct ManageAlarm {
+    config: Arc<AppConfig>,
+}
+
+impl ManageAlarm {
+    pub fn new(config: Arc<AppConfig>) -> Self {
+        Self { config }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AlarmArgs {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    time: Option<String>,
+    #[serde(default)]
+    repeat: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    volume: Option<u64>,
+    #[serde(default)]
+    id: Option<String>,
+}
+
+/// 与设备 alarmd 的 circle 枚举一一对应（取自 alarmd 二进制字符串）。
+fn alarm_circle_name(circle: i64) -> &'static str {
+    match circle {
+        0 => "once",
+        1 => "everyday",
+        2 => "workday",
+        3 => "mon_fri",
+        4 => "holiday",
+        5 => "weekend",
+        6 => "weekly",
+        7 => "monthly",
+        8 => "yearly",
+        _ => "unknown",
+    }
+}
+
+fn alarm_circle_value(repeat: &str) -> Option<i64> {
+    Some(match repeat {
+        "once" => 0,
+        "everyday" => 1,
+        "workday" => 2,
+        "mon_fri" => 3,
+        "holiday" => 4,
+        "weekend" => 5,
+        _ => return None,
+    })
+}
+
+fn format_alarm_time(ts: i64, tz: &Tz) -> String {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|dt| dt.with_timezone(tz).format("%Y-%m-%d %H:%M").to_string())
+        .unwrap_or_default()
+}
+
+/// 解析闹钟时间为 Unix 秒。支持 "HH:MM"、"YYYY-MM-DD HH:MM" 和纯数字时间戳。
+/// 只给时刻时：一次性闹钟若今天已过则顺延到明天；重复闹钟以今天为基准，
+/// 由 alarmd 推算下次触发（已实测基准时间在过去也能正确算出 next）。
+fn parse_alarm_time(
+    raw: &str,
+    tz: &Tz,
+    now: &chrono::DateTime<Tz>,
+    once: bool,
+) -> Result<i64, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err("time 不能为空".to_string());
+    }
+    if raw.len() >= 9 && raw.chars().all(|c| c.is_ascii_digit()) {
+        return raw
+            .parse::<i64>()
+            .map_err(|_| "无法解析 Unix 时间戳".to_string());
+    }
+    let naive = if let Ok(v) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M") {
+        v
+    } else if let Ok(v) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M") {
+        v
+    } else if let Ok(t) = chrono::NaiveTime::parse_from_str(raw, "%H:%M") {
+        let mut naive = now.date_naive().and_time(t);
+        if once && naive <= now.naive_local() {
+            naive += chrono::Duration::days(1);
+        }
+        naive
+    } else {
+        return Err(format!(
+            "无法解析时间 \"{raw}\"，支持 HH:MM 或 YYYY-MM-DD HH:MM"
+        ));
+    };
+    let ts = tz
+        .from_local_datetime(&naive)
+        .earliest()
+        .ok_or_else(|| "时间转换失败".to_string())?
+        .timestamp();
+    if once && ts <= now.timestamp() {
+        return Err(format!("时间 {raw} 已过，请与用户确认新的时间"));
+    }
+    Ok(ts)
+}
+
+/// 调用设备本地 alarm ubus 服务（/bin/ubus call alarm ...）。
+/// 所有方法都必须带 type 字段，否则 alarmd 返回 code=1。
+async fn alarm_ubus(method: &str, payload: &Value) -> Result<Value, ToolCallError> {
+    let payload = serde_json::to_string(payload)
+        .map_err(|e| ToolCallError(format!("序列化参数失败: {e}")))?;
+    let output = Command::new("/bin/ubus")
+        .args(["call", "alarm", method, &payload])
+        .output()
+        .await
+        .map_err(|e| ToolCallError(format!("执行 ubus 失败: {e}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let value: Value = serde_json::from_str(stdout.trim()).map_err(|_| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ToolCallError(format!(
+            "ubus 输出无法解析: {} {}",
+            stdout.trim(),
+            stderr.trim()
+        ))
+    })?;
+    let code = value.get("code").and_then(Value::as_i64).unwrap_or(-1);
+    if code != 0 {
+        return Err(ToolCallError(format!("alarm 服务返回 code={code}")));
+    }
+    Ok(value)
+}
+
+/// create 的返回形如 {"info": "{\"baby_course\":{\"id\":\"...\"}}"，info 是二次序列化的 JSON。
+fn extract_alarm_id(value: &Value) -> Option<String> {
+    fn find_id(v: &Value) -> Option<String> {
+        match v {
+            Value::Object(map) => {
+                if let Some(id) = map.get("id").and_then(Value::as_str) {
+                    return Some(id.to_string());
+                }
+                map.values().find_map(find_id)
+            }
+            Value::Array(items) => items.iter().find_map(find_id),
+            _ => None,
+        }
+    }
+    match value.get("info")? {
+        Value::String(s) => find_id(&serde_json::from_str::<Value>(s).ok()?),
+        other => find_id(other),
+    }
+}
+
+impl Tool for ManageAlarm {
+    const NAME: &'static str = "manage_alarm";
+    type Error = ToolCallError;
+    type Args = AlarmArgs;
+    type Output = String;
+
+    async fn definition(&self, _: String) -> ToolDefinition {
+        definition(
+            Self::NAME,
+            "管理音箱本地闹钟（会真实响铃）。action=create 设置闹钟：time 支持 \"HH:MM\"、\
+             \"YYYY-MM-DD HH:MM\" 或 Unix 秒级时间戳；repeat 可选 once(默认，一次性)/\
+             everyday(每天)/workday(工作日)/mon_fri(周一至周五)/weekend(周末)/holiday(节假日)；\
+             label 是闹钟备注；volume 音量 0-100，默认 30。\"X分钟后\"等相对时间先调用 \
+             get_current_time 算出绝对时间。action=query 查询现有闹钟并返回 id。\
+             action=delete/open/close 按 id 操作，id 必须来自 query 结果，\
+             不要删除或关闭用户没提到的闹钟。只有返回 code 0 才算成功，失败要如实告知。",
+            json!({
+                "action": {"type": "string", "enum": ["create", "query", "delete", "open", "close"]},
+                "time": {"type": ["string", "null"]},
+                "repeat": {"type": ["string", "null"], "enum": ["once", "everyday", "workday", "mon_fri", "weekend", "holiday"]},
+                "label": {"type": ["string", "null"]},
+                "volume": {"type": ["integer", "null"]},
+                "id": {"type": ["string", "null"]}
+            }),
+        )
+    }
+
+    async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+        let tz: Tz = self
+            .config
+            .agent
+            .timezone
+            .parse()
+            .unwrap_or(chrono_tz::Asia::Shanghai);
+        let now = chrono::Utc::now().with_timezone(&tz);
+        match args.action.trim().to_lowercase().as_str() {
+            "create" => {
+                let repeat = args.repeat.as_deref().unwrap_or("once").trim().to_lowercase();
+                let circle = alarm_circle_value(&repeat).ok_or_else(|| {
+                    ToolCallError(format!(
+                        "repeat \"{repeat}\" 不支持，可用 once/everyday/workday/mon_fri/weekend/holiday"
+                    ))
+                })?;
+                let raw = args
+                    .time
+                    .as_deref()
+                    .ok_or_else(|| ToolCallError("create 需要 time 参数".into()))?;
+                let timestamp =
+                    parse_alarm_time(raw, &tz, &now, circle == 0).map_err(ToolCallError)?;
+                let payload = json!({
+                    "type": "alarm",
+                    "timestamp": timestamp,
+                    "circle": circle,
+                    "volume": args.volume.unwrap_or(30),
+                    "event": args.label.clone().unwrap_or_default(),
+                    "extra": "",
+                    "behavior": "",
+                    "ringtone_query": "",
+                    "ringtone_type": "",
+                    "display_txt": "",
+                    "time_reminder": "",
+                });
+                let value = alarm_ubus("create", &payload).await?;
+                Ok(as_json_text(json!({
+                    "code": 0,
+                    "id": extract_alarm_id(&value),
+                    "time": format_alarm_time(timestamp, &tz),
+                    "repeat": repeat,
+                })))
+            }
+            "query" => {
+                let value = alarm_ubus("query", &json!({"type": "alarm"})).await?;
+                let info = match value.get("info") {
+                    Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
+                    Some(other) => other.clone(),
+                    None => Value::Null,
+                };
+                let list = info
+                    .get("alarm")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let alarms: Vec<Value> = list
+                    .iter()
+                    .map(|a| {
+                        json!({
+                            "id": a.get("id").cloned().unwrap_or(Value::Null),
+                            "time": format_alarm_time(
+                                a.get("timestamp").and_then(Value::as_i64).unwrap_or(0),
+                                &tz
+                            ),
+                            "repeat": alarm_circle_name(
+                                a.get("circle").and_then(Value::as_i64).unwrap_or(-1)
+                            ),
+                            "label": a.get("event").cloned().unwrap_or(json!("")),
+                            "volume": a.get("volume").cloned().unwrap_or(Value::Null),
+                            "status": a.get("status").cloned().unwrap_or(Value::Null),
+                        })
+                    })
+                    .collect();
+                Ok(as_json_text(json!({ "count": alarms.len(), "alarms": alarms })))
+            }
+            action @ ("delete" | "open" | "close") => {
+                let id = args
+                    .id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        ToolCallError(format!("{action} 需要 id，先用 query 获取闹钟 id"))
+                    })?;
+                let value = alarm_ubus(action, &json!({"type": "alarm", "id": id})).await?;
+                Ok(as_json_text(json!({
+                    "code": value.get("code").cloned().unwrap_or(json!(0)),
+                    "action": action,
+                    "id": id,
+                })))
+            }
+            other => Err(ToolCallError(format!(
+                "未知 action \"{other}\"，可用 create/query/delete/open/close"
+            ))),
+        }
+    }
+}
+
 macro_rules! music_tool {
     ($tool:ident, $args:ty, $name:literal, $desc:literal, $schema:expr, $body:expr) => {
         #[derive(Clone)]
@@ -634,3 +911,51 @@ music_tool!(
 #[allow(dead_code)]
 #[derive(Debug, Serialize)]
 struct ToolOutput(Value);
+
+#[cfg(test)]
+mod alarm_tests {
+    use super::*;
+
+    fn shanghai() -> Tz {
+        "Asia/Shanghai".parse().unwrap()
+    }
+
+    #[test]
+    fn circle_enum_matches_alarmd() {
+        assert_eq!(alarm_circle_value("once"), Some(0));
+        assert_eq!(alarm_circle_value("everyday"), Some(1));
+        assert_eq!(alarm_circle_value("workday"), Some(2));
+        assert_eq!(alarm_circle_value("weekend"), Some(5));
+        assert_eq!(alarm_circle_value("bogus"), None);
+        assert_eq!(alarm_circle_name(0), "once");
+        assert_eq!(alarm_circle_name(2), "workday");
+        assert_eq!(alarm_circle_name(99), "unknown");
+    }
+
+    #[test]
+    fn time_only_once_rolls_past_to_tomorrow() {
+        let tz = shanghai();
+        let now = tz.with_ymd_and_hms(2026, 11, 20, 18, 0, 0).unwrap();
+        let ts = parse_alarm_time("07:30", &tz, &now, true).unwrap();
+        assert_eq!(format_alarm_time(ts, &tz), "2026-11-21 07:30");
+    }
+
+    #[test]
+    fn explicit_past_once_is_rejected() {
+        let tz = shanghai();
+        let now = tz.with_ymd_and_hms(2026, 11, 20, 18, 0, 0).unwrap();
+        assert!(parse_alarm_time("2026-11-20 07:00", &tz, &now, true).is_err());
+        // 重复闹钟允许基准时间在过去，由 alarmd 推算下次触发。
+        assert!(parse_alarm_time("2026-11-20 07:00", &tz, &now, false).is_ok());
+    }
+
+    #[test]
+    fn future_datetime_and_epoch_parse() {
+        let tz = shanghai();
+        let now = tz.with_ymd_and_hms(2026, 11, 20, 18, 0, 0).unwrap();
+        let ts = parse_alarm_time("2026-11-21 07:30", &tz, &now, true).unwrap();
+        assert_eq!(format_alarm_time(ts, &tz), "2026-11-21 07:30");
+        let epoch = parse_alarm_time("1795254950", &tz, &now, true).unwrap();
+        assert_eq!(epoch, 1795254950);
+    }
+}

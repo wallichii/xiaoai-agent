@@ -30,6 +30,10 @@ pub const SPEAKER_AGENT_INSTRUCTIONS: &str = concat!(
     "当用户询问当前时间、日期、天气或预报时，必须调用工具获得实时信息。",
     "当用户询问新闻、最近发生的事、实时资料，或明确要求上网搜索时，必须调用 web_search 工具。",
     "基于搜索结果回答时，要简短说明信息来源；搜索结果不足或互相矛盾时，要说明无法确认。",
+    "当用户要设置、查询、修改或取消闹钟时，必须调用 manage_alarm 工具。",
+    "设置闹钟用 create 并给 time 和 repeat；查询用 query；取消或开关闹钟先 query 拿到 id 再 delete/open/close；",
+    "修改闹钟时间就是先 delete 旧的再 create 新的。不要动用户没有提到的闹钟。",
+    "只有工具返回 code 0 才可以说操作完成；工具报错或缺少 id 时要如实说明没能完成。",
     "当用户要求控制智能家居设备时，必须调用 Home Assistant 或 MCP 工具；",
     "控制智能家居前优先调用 ha_search，根据自然名称和区域查找目标；不要仅凭设备类别猜测 Home Assistant domain，风扇、灯等设备也可能属于 switch。",
     "ha_search 返回目标后必须使用完整 entity_id；查询当前状态调用 ha_get_state，控制设备调用 ha_call_service，多设备操作可调用 ha_bulk_control。",
@@ -88,6 +92,7 @@ impl AgentRuntime {
             .tool(GetCurrentTime::new(config.clone()))
             .tool(GetWeather::new(config.clone()))
             .tool(WebSearch::new(config.clone()))
+            .tool(ManageAlarm::new(config.clone()))
             .tool(EndConversation::new(control.clone()))
             .tool(SearchMusic::new(music.clone()))
             .tool(RequestMusicLoginCode::new(music.clone()))
