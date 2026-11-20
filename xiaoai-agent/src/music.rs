@@ -1129,7 +1129,10 @@ fn parse_qq_songs(data: &Value, key: &str) -> Vec<Song> {
 fn parse_qq_playlist(item: &Value) -> PlaylistSummary {
     PlaylistSummary {
         id: first_text(item, &["tid", "disstid", "dissid"]),
-        name: first_text(item, &["dissname", "title", "dirname", "name"]),
+        name: first_text(
+            item,
+            &["dissname", "title", "dirname", "dirName", "dir_name", "name"],
+        ),
         song_count: first_u64(
             item,
             &[
@@ -1403,7 +1406,7 @@ mod tests {
         let data = json!({
             "code": 200,
             "playlist": [
-                {"tid": 70001, "dirId": 10, "dissname": "通勤歌单", "songnum": 42},
+                {"tid": 70001, "dirId": 10, "dirName": "通勤歌单", "songNum": 42},
                 {"tid": "70002", "title": "收藏的歌单", "song_cnt": 7}
             ],
             "total": 2,
