@@ -56,27 +56,25 @@ impl Device {
     }
 
     pub async fn show_led(&self, id: u8) {
-        if !self.config.led_enabled || id == 0 {
-            return;
-        }
-        if let Err(err) = self
-            .run_script(&format!("/bin/show_led {id} >/dev/null 2>&1"))
-            .await
-        {
-            warn!("failed to show LED {id}: {err:?}");
-        }
+        self.set_led("/bin/show_led", id);
     }
 
     pub async fn shut_led(&self, id: u8) {
+        self.set_led("/bin/shut_led", id);
+    }
+
+    /// LED 状态只是视觉反馈，一次 /bin/sh 派生要 20-30ms，一轮里有多次串行等待。
+    /// 改成后台派发，不阻塞对话轮次。
+    fn set_led(&self, command: &str, id: u8) {
         if !self.config.led_enabled || id == 0 {
             return;
         }
-        if let Err(err) = self
-            .run_script(&format!("/bin/shut_led {id} >/dev/null 2>&1"))
-            .await
-        {
-            warn!("failed to shut LED {id}: {err:?}");
-        }
+        let script = format!("{command} {id} >/dev/null 2>&1");
+        tokio::spawn(async move {
+            if let Err(err) = run_shell(&script).await {
+                warn!("failed to set LED {id}: {err:?}");
+            }
+        });
     }
 
     pub async fn blink_ready(&self, id: u8, duration: Duration) {

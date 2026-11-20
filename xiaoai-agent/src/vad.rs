@@ -7,6 +7,13 @@ use crate::config::CaptureConfig;
 
 pub const BYTES_PER_SAMPLE: usize = 2;
 
+/// 判定语音开始所需的连续超阈值帧数。
+const VOICE_START_BLOCKS: u32 = 3;
+/// 噪声地板采样窗口（帧）。只保留最近的静音帧，跟随环境变化。
+const NOISE_WINDOW: usize = 50;
+/// 自适应阈值 = 噪声中位数 × 该系数，且不低于配置的固定阈值。
+const NOISE_THRESHOLD_RATIO: f64 = 3.0;
+
 pub enum SpeechEvent {
     SpeechStart(Vec<u8>),
     SpeechChunk(Vec<u8>),
@@ -33,6 +40,11 @@ pub struct SpeechCollector {
     silence_run_ms: u64,
     utterance_ms: u64,
     noise_levels: Vec<f64>,
+    /// 连续超过阈值的帧数。用于触发防抖：单帧瞬态噪声不再直接判为语音。
+    voice_run_blocks: u32,
+    /// 唤醒保护期剩余时长。期间音频直接丢弃，不计入噪声地板也不参与判定。
+    block_ms: u64,
+    wake_guard_ms_left: u64,
     last_completed: Option<Instant>,
     last_level_log: Instant,
 }
@@ -62,6 +74,9 @@ impl SpeechCollector {
             silence_run_ms: 0,
             utterance_ms: 0,
             noise_levels: Vec::new(),
+            voice_run_blocks: 0,
+            block_ms,
+            wake_guard_ms_left: config.wake_guard_ms,
             last_completed: None,
             last_level_log: Instant::now(),
         }
@@ -77,11 +92,28 @@ impl SpeechCollector {
         events
     }
 
+    /// 有效触发阈值：噪声样本足够时按环境中位数上浮，
+    /// 避免嘈杂环境下固定阈值被持续噪声击穿。
+    fn effective_threshold(&self) -> f64 {
+        if self.noise_levels.len() < 5 {
+            return self.threshold;
+        }
+        let mut levels = self.noise_levels.clone();
+        levels.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let p50 = levels[levels.len() / 2];
+        (p50 * NOISE_THRESHOLD_RATIO).max(self.threshold)
+    }
+
     pub fn log_noise_floor(&self, reason: &'static str) {
         self.log_noise_floor_with_trigger(reason, None);
     }
 
     fn push_block(&mut self, mut block: Vec<u8>) -> Vec<SpeechEvent> {
+        // 唤醒保护期：直接丢弃音频，避免应答音与 socket 积压被当成用户说话。
+        if self.wake_guard_ms_left > 0 {
+            self.wake_guard_ms_left = self.wake_guard_ms_left.saturating_sub(self.block_ms);
+            return Vec::new();
+        }
         if let Some(last_completed) = self.last_completed {
             if !self.in_speech && last_completed.elapsed() < self.cooldown {
                 return Vec::new();
@@ -96,23 +128,33 @@ impl SpeechCollector {
 
         let block_ms =
             (block.len() as u64 * 1000) / (self.sample_rate as u64 * BYTES_PER_SAMPLE as u64);
-        let is_voice = level >= self.threshold;
+        let is_voice = level >= self.effective_threshold();
 
         if !self.in_speech {
-            if !is_voice {
+            if is_voice {
+                self.voice_run_blocks += 1;
+            } else {
+                self.voice_run_blocks = 0;
                 self.noise_levels.push(level);
+                if self.noise_levels.len() > NOISE_WINDOW {
+                    self.noise_levels.remove(0);
+                }
             }
             self.pre_roll.push_back(block.clone());
             while self.pre_roll.len() > self.pre_roll_blocks {
                 self.pre_roll.pop_front();
             }
-            if is_voice {
+            // 必须连续多帧超阈值才判定语音开始：单帧瞬态噪声
+            // （关门声、电流声、衣物摩擦）不再触发一次完整识别。
+            if self.voice_run_blocks >= VOICE_START_BLOCKS {
                 self.in_speech = true;
                 self.utterance.clear();
                 for item in &self.pre_roll {
                     self.utterance.extend_from_slice(item);
                 }
-                self.voiced_ms = block_ms;
+                // 触发前防抖累积的那几帧同样是语音，必须计入有声时长，
+                // 否则短句会被 min_speech_ms 误判为过短而丢弃。
+                self.voiced_ms = block_ms * self.voice_run_blocks as u64;
                 self.silence_run_ms = 0;
                 self.utterance_ms = block_ms * self.pre_roll.len() as u64;
                 self.log_noise_floor_with_trigger("speech_start", Some(level));
@@ -169,6 +211,7 @@ impl SpeechCollector {
         self.pre_roll.clear();
         self.in_speech = false;
         self.voiced_ms = 0;
+        self.voice_run_blocks = 0;
         self.silence_run_ms = 0;
         self.utterance_ms = 0;
         self.noise_levels.clear();
@@ -184,7 +227,7 @@ impl SpeechCollector {
         info!(
             "CAPTURE_NOISE_FLOOR reason={reason} samples={} rms_p50={p50:.5} rms_p95={p95:.5} threshold={:.5} trigger={trigger:.5}",
             levels.len(),
-            self.threshold,
+            self.effective_threshold(),
         );
     }
 }
@@ -259,6 +302,9 @@ mod tests {
         assert!(collector.push(&pcm_block(100)).is_empty());
         assert!(collector.push(&pcm_block(200)).is_empty());
 
+        // 防抖：前两帧语音不触发，第三帧才判定 SpeechStart
+        assert!(collector.push(&pcm_block(10_000)).is_empty());
+        assert!(collector.push(&pcm_block(10_000)).is_empty());
         let events = collector.push(&pcm_block(10_000));
         assert_eq!(events.len(), 1);
         let SpeechEvent::SpeechStart(prefix) = &events[0] else {
@@ -283,9 +329,12 @@ mod tests {
     #[test]
     fn short_speech_is_streamed_then_rejected() {
         let mut config = test_config();
-        config.min_speech_ms = 300;
+        // 防抖要求至少 3 帧语音（voiced_ms=300），min_speech_ms 需更高才能走到 reject
+        config.min_speech_ms = 400;
         let mut collector = SpeechCollector::new(&config);
 
+        assert!(collector.push(&pcm_block(10_000)).is_empty());
+        assert!(collector.push(&pcm_block(10_000)).is_empty());
         assert!(matches!(
             collector.push(&pcm_block(10_000)).as_slice(),
             [SpeechEvent::SpeechStart(_)]
@@ -298,5 +347,57 @@ mod tests {
             collector.push(&pcm_block(0)).as_slice(),
             [SpeechEvent::SpeechChunk(_), SpeechEvent::SpeechRejected]
         ));
+    }
+
+    #[test]
+    fn transient_noise_does_not_trigger_speech() {
+        let mut collector = SpeechCollector::new(&test_config());
+        for _ in 0..3 {
+            assert!(collector.push(&pcm_block(100)).is_empty());
+        }
+        // 单帧瞬态噪声，随后回落静音：计数器复位，不应触发
+        assert!(collector.push(&pcm_block(10_000)).is_empty());
+        assert!(collector.push(&pcm_block(100)).is_empty());
+        assert!(collector.push(&pcm_block(10_000)).is_empty());
+        assert!(collector.push(&pcm_block(10_000)).is_empty());
+        assert!(collector.push(&pcm_block(100)).is_empty());
+    }
+
+    #[test]
+    fn debounce_blocks_count_as_voiced() {
+        let mut config = test_config();
+        // 恰好 3 帧语音即说完的短句，应通过 min_speech_ms 判定
+        config.min_speech_ms = 300;
+        let mut collector = SpeechCollector::new(&config);
+
+        assert!(collector.push(&pcm_block(10_000)).is_empty());
+        assert!(collector.push(&pcm_block(10_000)).is_empty());
+        assert!(matches!(
+            collector.push(&pcm_block(10_000)).as_slice(),
+            [SpeechEvent::SpeechStart(_)]
+        ));
+        assert!(matches!(
+            collector.push(&pcm_block(0)).as_slice(),
+            [SpeechEvent::SpeechChunk(_)]
+        ));
+        assert!(matches!(
+            collector.push(&pcm_block(0)).as_slice(),
+            [SpeechEvent::SpeechChunk(_), SpeechEvent::Utterance(_)]
+        ));
+    }
+
+    #[test]
+    fn threshold_adapts_to_noise_floor() {
+        let mut config = test_config();
+        config.threshold = 0.01;
+        let mut collector = SpeechCollector::new(&config);
+        // 环境噪声 RMS ≈ 0.0061，自适应阈值升至 ≈0.0183
+        for _ in 0..6 {
+            assert!(collector.push(&pcm_block(200)).is_empty());
+        }
+        // 400 ≈ 0.0122：高于固定阈值 0.01，但低于自适应阈值，连续 3 帧也不应触发
+        for _ in 0..3 {
+            assert!(collector.push(&pcm_block(400)).is_empty());
+        }
     }
 }

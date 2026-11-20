@@ -124,6 +124,9 @@ pub struct CaptureConfig {
     pub min_speech_ms: u64,
     pub max_utterance_s: f64,
     pub cooldown_s: f64,
+    /// 唤醒后丢弃的音频时长。原生 mipns 的应答音经由 speech.usock 回灌，
+    /// 且唤醒到开始采集之间 socket 会积压，需在开头屏蔽掉，否则会被当成用户说话。
+    pub wake_guard_ms: u64,
     pub print_levels: bool,
 }
 
@@ -139,6 +142,7 @@ impl Default for CaptureConfig {
             min_speech_ms: 300,
             max_utterance_s: 15.0,
             cooldown_s: 0.7,
+            wake_guard_ms: 0,
             print_levels: false,
         }
     }
@@ -150,6 +154,8 @@ pub struct AsrConfig {
     pub provider: AsrProvider,
     pub open_ai: OpenAiAsrConfig,
     pub openai_realtime: OpenAiRealtimeAsrConfig,
+    pub qwen_realtime: QwenRealtimeAsrConfig,
+    pub dashscope: DashScopeAsrConfig,
 }
 
 impl Default for AsrConfig {
@@ -158,6 +164,8 @@ impl Default for AsrConfig {
             provider: AsrProvider::OpenAi,
             open_ai: OpenAiAsrConfig::default(),
             openai_realtime: OpenAiRealtimeAsrConfig::default(),
+            qwen_realtime: QwenRealtimeAsrConfig::default(),
+            dashscope: DashScopeAsrConfig::default(),
         }
     }
 }
@@ -170,6 +178,41 @@ pub enum AsrProvider {
     OpenAi,
     #[serde(alias = "openai_realtime", alias = "open_ai_realtime")]
     OpenAiRealtime,
+    #[serde(alias = "dashscope", alias = "qwen", alias = "qianwen")]
+    DashScope,
+    #[serde(alias = "qwen_realtime", alias = "dashscope_realtime")]
+    QwenRealtime,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct QwenRealtimeAsrConfig {
+    /// 千问实时 ASR 的 base_url。实际连接地址为
+    /// `{base_url}/api-ws/v1/realtime?model={model}`，若 base_url 已含
+    /// `/api-ws/v1` 也能正确拼接。
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub language: String,
+    pub target_sample_rate: u32,
+    pub timeout_s: f64,
+    pub retries: u32,
+    pub server_vad: RealtimeServerVadConfig,
+}
+
+impl Default for QwenRealtimeAsrConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://dashscope.aliyuncs.com".to_string(),
+            api_key: "EMPTY".to_string(),
+            model: "qwen3-asr-flash-realtime".to_string(),
+            language: "zh".to_string(),
+            target_sample_rate: 16_000,
+            timeout_s: 10.0,
+            retries: 1,
+            server_vad: RealtimeServerVadConfig::default(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -228,6 +271,31 @@ impl Default for OpenAiRealtimeAsrConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
+pub struct DashScopeAsrConfig {
+    // 完整接口地址，Token Plan 与百炼按量付费的路径不同，因此不拼接固定后缀。
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub language: String,
+    pub timeout_s: f64,
+    pub retries: u32,
+}
+
+impl Default for DashScopeAsrConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://token-plan.maas.qianwenaiapi.com/api/v1/services/aigc/multimodal-generation/generation".to_string(),
+            api_key: "EMPTY".to_string(),
+            model: "qwen-audio-3.0-asr-flash".to_string(),
+            language: "zh".to_string(),
+            timeout_s: 15.0,
+            retries: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
 pub struct RealtimeServerVadConfig {
     pub enabled: bool,
     pub prefix_padding_ms: u32,
@@ -257,6 +325,7 @@ pub struct LlmConfig {
     pub max_tokens: u64,
     pub temperature: f64,
     pub thinking: LlmThinkingConfig,
+    pub enable_search: bool,
 }
 
 impl Default for LlmConfig {
@@ -270,6 +339,7 @@ impl Default for LlmConfig {
             max_tokens: 300,
             temperature: 0.5,
             thinking: LlmThinkingConfig::default(),
+            enable_search: false,
         }
     }
 }
@@ -333,6 +403,11 @@ pub struct WeatherConfig {
     pub default_location: String,
     pub ip_lookup_url: String,
     pub timeout_s: f64,
+    pub jwt_kid: String,
+    pub jwt_iss: String,
+    pub jwt_sub: String,
+    pub jwt_key_path: String,
+    pub jwt_ttl_s: u64,
 }
 
 impl Default for WeatherConfig {
@@ -340,8 +415,13 @@ impl Default for WeatherConfig {
         Self {
             qweather_url: String::new(),
             default_location: String::new(),
-            ip_lookup_url: "https://ipapi.co/json/".to_string(),
+            ip_lookup_url: "https://ipinfo.io/json".to_string(),
             timeout_s: 5.0,
+            jwt_kid: String::new(),
+            jwt_iss: String::new(),
+            jwt_sub: String::new(),
+            jwt_key_path: String::new(),
+            jwt_ttl_s: 900,
         }
     }
 }
@@ -350,6 +430,8 @@ impl Default for WeatherConfig {
 #[serde(default)]
 pub struct WebSearchConfig {
     pub enabled: bool,
+    pub backend: String,
+    pub qwen_model: String,
     pub tavily_url: String,
     pub api_key: String,
     pub timeout_s: f64,
@@ -361,9 +443,11 @@ impl Default for WebSearchConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            backend: "tavily".to_string(),
+            qwen_model: "qwen3.7-plus".to_string(),
             tavily_url: "https://api.tavily.com/search".to_string(),
             api_key: String::new(),
-            timeout_s: 10.0,
+            timeout_s: 20.0,
             max_results: 3,
             search_depth: "basic".to_string(),
         }

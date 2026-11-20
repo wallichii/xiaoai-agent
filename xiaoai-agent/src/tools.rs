@@ -143,6 +143,48 @@ impl WebSearch {
             client: reqwest::Client::new(),
         }
     }
+
+    /// 通过千问 Responses API 的 web_search 工具检索（Chat Completions 的
+    /// enable_search 在该端点不生效，只有 Responses 协议会真正联网）。
+    async fn search_with_qwen(&self, query: &str) -> Result<String, ToolCallError> {
+        let settings = &self.config.agent.web_search;
+        let llm = &self.config.llm;
+        if llm.api_key.trim().is_empty() {
+            return Err(anyhow::anyhow!("llm.api_key is empty").into());
+        }
+
+        let url = format!("{}/responses", llm.base_url.trim().trim_end_matches('/'));
+        let request = json!({
+            "model": settings.qwen_model.trim(),
+            "input": query,
+            "tools": [{"type": "web_search"}],
+        });
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(llm.api_key.trim())
+            .json(&request)
+            .timeout(timeout_duration(settings.timeout_s))
+            .send()
+            .await
+            .context("Qwen web search request failed")?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("failed to read Qwen web search response")?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "Qwen web search failed with status {status}: {}",
+                truncate_chars(&body, 300)
+            )
+            .into());
+        }
+        let data: Value =
+            serde_json::from_str(&body).context("invalid Qwen web search response JSON")?;
+        Ok(as_json_text(summarize_qwen_response(query, data)))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,22 +222,28 @@ impl Tool for WebSearch {
         if !settings.enabled {
             return Err(anyhow::anyhow!("agent.web_search.enabled is false").into());
         }
-        if settings.api_key.trim().is_empty() {
-            return Err(anyhow::anyhow!("agent.web_search.api_key is empty").into());
-        }
 
         let query = args.query.trim();
         if query.is_empty() {
             return Err(anyhow::anyhow!("web search query is empty").into());
         }
-        let topic = match args.topic.trim() {
-            "news" => "news",
-            _ => "general",
-        };
+
+        if settings.backend.trim().eq_ignore_ascii_case("qwen") {
+            return self.search_with_qwen(query).await;
+        }
+
+        if settings.api_key.trim().is_empty() {
+            return Err(anyhow::anyhow!("agent.web_search.api_key is empty").into());
+        }
+
         let max_results = args
             .max_results
             .unwrap_or(settings.max_results)
             .clamp(1, 10);
+        let topic = match args.topic.trim() {
+            "news" => "news",
+            _ => "general",
+        };
         let mut request = Map::new();
         request.insert("query".to_string(), json!(query));
         request.insert("topic".to_string(), json!(topic));
@@ -251,6 +299,47 @@ fn normalize_search_depth(value: &str) -> &'static str {
         "advanced" => "advanced",
         _ => "basic",
     }
+}
+
+fn summarize_qwen_response(query: &str, data: Value) -> Value {
+    let mut answer = String::new();
+    let mut sources: Vec<String> = Vec::new();
+    if let Some(items) = data.get("output").and_then(Value::as_array) {
+        for item in items {
+            match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                "message" => {
+                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                        for part in parts {
+                            if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                answer.push_str(text);
+                            }
+                        }
+                    }
+                }
+                "web_search_call" => {
+                    if let Some(list) = item
+                        .get("action")
+                        .and_then(|action| action.get("sources"))
+                        .and_then(Value::as_array)
+                    {
+                        for source in list {
+                            if let Some(url) = source.as_str() {
+                                if !sources.iter().any(|existing| existing == url) {
+                                    sources.push(url.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    json!({
+        "query": query,
+        "answer": truncate_chars(answer.trim(), 600),
+        "sources": sources.into_iter().take(5).collect::<Vec<_>>(),
+    })
 }
 
 fn summarize_tavily_response(query: &str, data: Value, max_results: usize) -> Value {

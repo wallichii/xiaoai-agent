@@ -5,6 +5,7 @@ use reqwest::multipart::{Form, Part};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::time::Instant;
 use tokio::sync::mpsc as tokio_mpsc;
 use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
@@ -12,11 +13,12 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::Message;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::config::{
-    timeout_duration, AsrConfig, AsrProvider, OpenAiAsrConfig, OpenAiRealtimeAsrConfig,
+    timeout_duration, AsrConfig, AsrProvider, DashScopeAsrConfig, OpenAiAsrConfig,
+    OpenAiRealtimeAsrConfig, QwenRealtimeAsrConfig,
 };
 use crate::vad::BYTES_PER_SAMPLE;
 
@@ -24,6 +26,8 @@ use crate::vad::BYTES_PER_SAMPLE;
 pub enum AsrClient {
     OpenAi(OpenAiAsr),
     OpenAiRealtime(OpenAiRealtimeAsr),
+    QwenRealtime(QwenRealtimeAsr),
+    DashScope(DashScopeAsr),
 }
 
 impl AsrClient {
@@ -33,6 +37,10 @@ impl AsrClient {
             AsrProvider::OpenAiRealtime => {
                 Self::OpenAiRealtime(OpenAiRealtimeAsr::new(config.openai_realtime))
             }
+            AsrProvider::DashScope => Self::DashScope(DashScopeAsr::new(config.dashscope)),
+            AsrProvider::QwenRealtime => {
+                Self::QwenRealtime(QwenRealtimeAsr::new(config.qwen_realtime))
+            }
         })
     }
 
@@ -40,6 +48,8 @@ impl AsrClient {
         match self {
             Self::OpenAi(asr) => asr.transcribe_pcm(pcm, sample_rate).await,
             Self::OpenAiRealtime(asr) => asr.transcribe_pcm(pcm, sample_rate).await,
+            Self::QwenRealtime(asr) => asr.transcribe_pcm(pcm, sample_rate).await,
+            Self::DashScope(asr) => asr.transcribe_pcm(pcm, sample_rate).await,
         }
     }
 
@@ -49,6 +59,7 @@ impl AsrClient {
     ) -> anyhow::Result<Option<RealtimeAsrSession>> {
         match self {
             Self::OpenAiRealtime(asr) => Ok(Some(asr.start_streaming_session(sample_rate).await?)),
+            Self::QwenRealtime(asr) => Ok(Some(asr.start_streaming_session(sample_rate).await?)),
             _ => Ok(None),
         }
     }
@@ -121,6 +132,107 @@ impl OpenAiAsr {
         let parsed: TranscriptionResponse =
             serde_json::from_str(&text).with_context(|| format!("invalid ASR response: {text}"))?;
         Ok(parsed.text.trim().to_string())
+    }
+}
+
+#[derive(Clone)]
+pub struct DashScopeAsr {
+    config: DashScopeAsrConfig,
+    client: Client,
+}
+
+impl DashScopeAsr {
+    pub fn new(config: DashScopeAsrConfig) -> Self {
+        Self {
+            config,
+            client: Client::new(),
+        }
+    }
+
+    pub async fn transcribe_pcm(&self, pcm: &[u8], sample_rate: u32) -> anyhow::Result<String> {
+        let attempts = self.config.retries.saturating_add(1);
+        let mut last_error = None;
+
+        for attempt in 1..=attempts {
+            match self.transcribe_pcm_once(pcm, sample_rate).await {
+                Ok(text) => return Ok(text),
+                Err(err) => {
+                    if attempt < attempts {
+                        warn!("DashScope ASR attempt {attempt}/{attempts} failed: {err:?}");
+                    }
+                    last_error = Some(err);
+                }
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("DashScope ASR failed without attempts")))
+    }
+
+    /// 使用 DashScope 多模态接口提交整段 WAV，读取 output.text。
+    async fn transcribe_pcm_once(&self, pcm: &[u8], sample_rate: u32) -> anyhow::Result<String> {
+        let audio = base64::engine::general_purpose::STANDARD.encode(wav_bytes(pcm, sample_rate));
+        let audio_b64_len = audio.len() as u64;
+        let mut parameters = json!({ "format": "wav", "sample_rate": sample_rate });
+        if !self.config.language.trim().is_empty() {
+            parameters["language_hints"] = json!([self.config.language.trim()]);
+        }
+        let body = json!({
+            "model": self.config.model,
+            "input": {
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "input_audio",
+                        "input_audio": { "data": format!("data:audio/wav;base64,{audio}") }
+                    }]
+                }]
+            },
+            "parameters": parameters,
+        });
+
+        let mut request = self.client.post(self.config.base_url.trim()).json(&body);
+        if !self.config.api_key.trim().is_empty() && self.config.api_key != "EMPTY" {
+            request = request.bearer_auth(&self.config.api_key);
+        }
+
+        // 分段埋点：upload_ms 覆盖上传+服务端处理+响应头，body_ms 覆盖读响应体。
+        // 两者能区分"服务端慢/网络慢"与"响应体传输慢"，用于定位偶发的 12s 级耗时。
+        let started = Instant::now();
+        let response = timeout(timeout_duration(self.config.timeout_s), request.send())
+            .await
+            .context("DashScope ASR request timed out")??;
+        let head_ms = started.elapsed().as_millis() as u64;
+        let status = response.status();
+        let body_started = Instant::now();
+        let text = response.text().await?;
+        let body_ms = body_started.elapsed().as_millis() as u64;
+        info!(
+            audio_ms = pcm.len() as u64 * 1000 / (sample_rate as u64 * BYTES_PER_SAMPLE as u64),
+            payload_bytes = audio_b64_len,
+            head_ms,
+            body_ms,
+            total_ms = started.elapsed().as_millis() as u64,
+            status = status.as_u16(),
+            "ASR_TIMING"
+        );
+        if status == reqwest::StatusCode::BAD_REQUEST {
+            // 400 表示音频不含有效语音（静音/过短），按空转写处理。
+            warn!("DashScope ASR rejected audio status={status} body={text}");
+            return Ok(String::new());
+        }
+        if !status.is_success() {
+            anyhow::bail!("DashScope ASR request failed status={status} body={text}");
+        }
+
+        let parsed: Value =
+            serde_json::from_str(&text).with_context(|| format!("invalid ASR response: {text}"))?;
+        let transcription = ["/output/text", "/text", "/output/sentence/text", "/sentence/text"]
+            .iter()
+            .find_map(|path| parsed.pointer(path).and_then(Value::as_str))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        Ok(transcription)
     }
 }
 
@@ -246,7 +358,13 @@ impl OpenAiRealtimeAsr {
 
         let (tx, rx) = tokio_mpsc::channel(256);
         let (event_tx, event_rx) = tokio_mpsc::unbounded_channel();
-        tokio::spawn(run_realtime_stream(ws, rx, event_tx));
+        tokio::spawn(run_realtime_stream(
+            ws,
+            rx,
+            event_tx,
+            RealtimeProtocol::OpenAi,
+            self.config.server_vad.enabled,
+        ));
 
         Ok(RealtimeAsrSession {
             tx,
@@ -255,8 +373,143 @@ impl OpenAiRealtimeAsr {
             target_sample_rate: self.config.target_sample_rate,
             timeout_s: self.config.timeout_s,
             server_vad_enabled: self.config.server_vad.enabled,
+            protocol: RealtimeProtocol::OpenAi,
         })
     }
+}
+
+/// 千问实时 ASR（qwen3-asr-flash-realtime 等）。
+/// 与 OpenAI Realtime 的差异：
+/// - URL 固定为 `{host}/api-ws/v1/realtime?model=...`
+/// - `session.update` 用扁平的 `modalities`/`input_audio_format`/`sample_rate`
+/// - 增量事件名是 `...transcription.text`，字段为 `text`
+/// - VAD 模式推完音频必须先发 `session.finish`，否则 completed 事件会丢
+#[derive(Clone)]
+pub struct QwenRealtimeAsr {
+    config: QwenRealtimeAsrConfig,
+}
+
+impl QwenRealtimeAsr {
+    pub fn new(config: QwenRealtimeAsrConfig) -> Self {
+        Self { config }
+    }
+
+    pub async fn transcribe_pcm(&self, pcm: &[u8], sample_rate: u32) -> anyhow::Result<String> {
+        let mut session = self.start_streaming_session(sample_rate).await?;
+        session.appender().append_pcm(pcm.to_vec()).await?;
+        session.commit_and_transcribe().await
+    }
+
+    pub async fn start_streaming_session(
+        &self,
+        sample_rate: u32,
+    ) -> anyhow::Result<RealtimeAsrSession> {
+        timeout(
+            timeout_duration(self.config.timeout_s),
+            self.start_streaming_session_inner(sample_rate),
+        )
+        .await
+        .context("Qwen Realtime ASR connection timed out")?
+    }
+
+    async fn start_streaming_session_inner(
+        &self,
+        sample_rate: u32,
+    ) -> anyhow::Result<RealtimeAsrSession> {
+        let url = qwen_realtime_ws_url(&self.config.base_url, &self.config.model)?;
+        let mut request = url
+            .as_str()
+            .into_client_request()
+            .with_context(|| format!("invalid Qwen Realtime ASR websocket URL: {url}"))?;
+
+        request.headers_mut().insert(
+            HeaderName::from_static("openai-beta"),
+            HeaderValue::from_static("realtime=v1"),
+        );
+        if !self.config.api_key.trim().is_empty() && self.config.api_key != "EMPTY" {
+            let value = HeaderValue::from_str(&format!("Bearer {}", self.config.api_key))
+                .context("invalid Qwen Realtime ASR API key header")?;
+            request.headers_mut().insert(AUTHORIZATION, value);
+        }
+
+        let (ws, _response) = connect_async(request)
+            .await
+            .with_context(|| format!("connect Qwen Realtime ASR websocket {url}"))?;
+
+        let turn_detection = if self.config.server_vad.enabled {
+            json!({
+                "type": "server_vad",
+                "threshold": self.config.server_vad.threshold,
+                "silence_duration_ms": self.config.server_vad.silence_duration_ms,
+            })
+        } else {
+            Value::Null
+        };
+
+        let mut ws = ws;
+        send_realtime_event(
+            &mut ws,
+            json!({
+                "type": "session.update",
+                "session": {
+                    "modalities": ["text"],
+                    "input_audio_format": "pcm",
+                    "sample_rate": self.config.target_sample_rate,
+                    "turn_detection": turn_detection,
+                },
+            }),
+        )
+        .await?;
+
+        let (tx, rx) = tokio_mpsc::channel(256);
+        let (event_tx, event_rx) = tokio_mpsc::unbounded_channel();
+        tokio::spawn(run_realtime_stream(
+            ws,
+            rx,
+            event_tx,
+            RealtimeProtocol::Qwen,
+            self.config.server_vad.enabled,
+        ));
+
+        Ok(RealtimeAsrSession {
+            tx,
+            event_rx,
+            sample_rate,
+            target_sample_rate: self.config.target_sample_rate,
+            timeout_s: self.config.timeout_s,
+            server_vad_enabled: self.config.server_vad.enabled,
+            protocol: RealtimeProtocol::Qwen,
+        })
+    }
+}
+/// 千问的 realtime 路径固定为 `/api-ws/v1/realtime`，与 OpenAI 的
+/// `/v1/realtime` 不同，所以不能复用 realtime_ws_url。
+fn qwen_realtime_ws_url(base_url: &str, model: &str) -> anyhow::Result<Url> {
+    let mut url = Url::parse(base_url.trim())
+        .with_context(|| format!("invalid Qwen Realtime ASR base_url: {base_url}"))?;
+    let path = url.path().trim_end_matches('/').to_string();
+    let path = if path.ends_with("/api-ws/v1/realtime") {
+        path
+    } else if path.ends_with("/api-ws/v1") {
+        format!("{path}/realtime")
+    } else {
+        format!("{path}/api-ws/v1/realtime")
+    };
+    url.set_path(&path);
+    let scheme = match url.scheme() {
+        "ws" | "wss" => url.scheme().to_string(),
+        _ => "wss".to_string(),
+    };
+    url.set_scheme(&scheme)
+        .map_err(|_| anyhow::anyhow!("invalid Qwen Realtime ASR scheme"))?;
+    url.query_pairs_mut().append_pair("model", model);
+    Ok(url)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RealtimeProtocol {
+    OpenAi,
+    Qwen,
 }
 
 pub struct RealtimeAsrSession {
@@ -266,6 +519,7 @@ pub struct RealtimeAsrSession {
     target_sample_rate: u32,
     timeout_s: f64,
     server_vad_enabled: bool,
+    protocol: RealtimeProtocol,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,6 +560,13 @@ impl RealtimeAsrSession {
 
     pub async fn commit_and_transcribe(mut self) -> anyhow::Result<String> {
         self.commit().await?;
+        if self.protocol == RealtimeProtocol::Qwen && !self.server_vad_enabled {
+            // 千问 Manual 模式：commit 之后必须 finish，否则服务端不返回结果。
+            self.tx
+                .send(RealtimeStreamCommand::Finish)
+                .await
+                .context("finish Qwen Realtime ASR session")?;
+        }
         timeout(timeout_duration(self.timeout_s), async {
             loop {
                 if let RealtimeAsrEvent::Transcript(text) = self.next_event().await? {
@@ -353,6 +614,7 @@ enum RealtimeStreamCommand {
     Append(Vec<u8>),
     Clear,
     Commit,
+    Finish,
     Close,
 }
 
@@ -360,12 +622,18 @@ async fn run_realtime_stream<S>(
     mut ws: S,
     mut rx: tokio_mpsc::Receiver<RealtimeStreamCommand>,
     event_tx: tokio_mpsc::UnboundedSender<anyhow::Result<RealtimeAsrEvent>>,
+    protocol: RealtimeProtocol,
+    server_vad_enabled: bool,
 ) where
     S: futures::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
         + futures::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
         + Unpin,
 {
     let mut last_delta = String::new();
+    // 已由服务端自动完成的转写片段。千问在音频间隙会主动断句，
+    // 这些片段要累积起来，而不是当成整轮结果。
+    let mut collected = String::new();
+    let mut finish_requested = false;
 
     loop {
         tokio::select! {
@@ -395,6 +663,10 @@ async fn run_realtime_stream<S>(
                         let _ = ws.close().await;
                         break;
                     }
+                    RealtimeStreamCommand::Finish => {
+                        finish_requested = true;
+                        send_realtime_event(&mut ws, json!({ "type": "session.finish" })).await
+                    }
                 };
                 if let Err(err) = result {
                     let _ = event_tx.send(Err(err));
@@ -403,8 +675,13 @@ async fn run_realtime_stream<S>(
             }
             message = ws.next() => {
                 let Some(message) = message else {
-                    if !last_delta.trim().is_empty() {
-                        let _ = event_tx.send(Ok(RealtimeAsrEvent::Transcript(last_delta.trim().to_string())));
+                    let residual = if !last_delta.trim().is_empty() {
+                        last_delta.trim().to_string()
+                    } else {
+                        collected.trim().to_string()
+                    };
+                    if !residual.is_empty() {
+                        let _ = event_tx.send(Ok(RealtimeAsrEvent::Transcript(residual)));
                     } else {
                         let _ = event_tx.send(Err(anyhow::anyhow!(
                             "Realtime ASR websocket ended before transcript completed"
@@ -451,14 +728,61 @@ async fn run_realtime_stream<S>(
                             .unwrap_or_default()
                             .trim()
                             .to_string();
-                        let _ = event_tx.send(Ok(RealtimeAsrEvent::Transcript(text)));
+                        // 千问 Manual + 本地 VAD：服务端会在任意音频间隙自动完成并重置
+                        // item，而我们此时仍在录音。若直接收尾会让后续 append 全部失败，
+                        // 所以先累积，等本地 VAD 判定说完、发出 Finish 后再交结果。
+                        if protocol == RealtimeProtocol::Qwen
+                            && !server_vad_enabled
+                            && !finish_requested
+                        {
+                            if !text.is_empty() {
+                                if !collected.is_empty() {
+                                    collected.push(' ');
+                                }
+                                collected.push_str(&text);
+                            }
+                            last_delta.clear();
+                            continue;
+                        }
+                        if !text.is_empty() {
+                            if !collected.is_empty() {
+                                collected.push(' ');
+                            }
+                            collected.push_str(&text);
+                        }
+                        let _ = event_tx.send(Ok(RealtimeAsrEvent::Transcript(
+                            collected.trim().to_string(),
+                        )));
                         let _ = ws.close().await;
                         break;
                     }
                     Some("conversation.item.input_audio_transcription.delta") => {
-                        if let Some(delta) = event.get("delta").and_then(Value::as_str) {
-                            last_delta.push_str(delta);
+                        // OpenAI 用 `delta` 增量拼接，千问用 `stash` 返回累积快照。
+                        let field = match protocol {
+                            RealtimeProtocol::OpenAi => "delta",
+                            RealtimeProtocol::Qwen => "stash",
+                        };
+                        if let Some(value) = event.get(field).and_then(Value::as_str) {
+                            match protocol {
+                                RealtimeProtocol::OpenAi => last_delta.push_str(value),
+                                RealtimeProtocol::Qwen => last_delta = value.to_string(),
+                            }
                         }
+                    }
+                    Some("session.finished") => {
+                        if !last_delta.trim().is_empty() {
+                            if !collected.is_empty() {
+                                collected.push(' ');
+                            }
+                            collected.push_str(last_delta.trim());
+                        }
+                        if !collected.trim().is_empty() {
+                            let _ = event_tx.send(Ok(RealtimeAsrEvent::Transcript(
+                                collected.trim().to_string(),
+                            )));
+                        }
+                        let _ = ws.close().await;
+                        break;
                     }
                     Some("error") => {
                         let _ = event_tx.send(Err(anyhow::anyhow!(

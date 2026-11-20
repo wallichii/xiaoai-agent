@@ -1,12 +1,16 @@
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Context;
+use futures::StreamExt;
+use rig_core::agent::MultiTurnStreamItem;
 use rig_core::client::CompletionClient;
 use rig_core::completion::Prompt;
 use rig_core::providers::{anthropic, openai};
+use rig_core::streaming::{StreamedAssistantContent, StreamingPrompt};
 use rig_core::tool::server::{ToolServer, ToolServerHandle};
 use serde_json::{json, Value};
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc::UnboundedSender, Mutex};
 use tracing::{info, warn};
 
 use crate::config::{timeout_duration, AppConfig, LlmProtocol, LlmThinkingMode};
@@ -25,7 +29,7 @@ pub const SPEAKER_AGENT_INSTRUCTIONS: &str = concat!(
     "不要使用 Markdown，不要列太长的清单。",
     "当用户询问当前时间、日期、天气或预报时，必须调用工具获得实时信息。",
     "当用户询问新闻、最近发生的事、实时资料，或明确要求上网搜索时，必须调用 web_search 工具。",
-    "基于搜索结果回答时，要简短说明信息来源；搜索结果不足或互相矛盾时，要说无法确认。",
+    "基于搜索结果回答时，要简短说明信息来源；搜索结果不足或互相矛盾时，要说明无法确认。",
     "当用户要求控制智能家居设备时，必须调用 Home Assistant 或 MCP 工具；",
     "控制智能家居前优先调用 ha_search，根据自然名称和区域查找目标；不要仅凭设备类别猜测 Home Assistant domain，风扇、灯等设备也可能属于 switch。",
     "ha_search 返回目标后必须使用完整 entity_id；查询当前状态调用 ha_get_state，控制设备调用 ha_call_service，多设备操作可调用 ha_bulk_control。",
@@ -53,6 +57,9 @@ pub struct AgentTurnResult {
     pub text: String,
     pub should_end: bool,
     pub end_reason: String,
+    /// 首句已通过 first_sentence_tx 发出时，记录其在 text 中的字节长度。
+    /// main.rs 用这个切片分离"已播首句"与"剩余文本"，避免重复播报。
+    pub first_sentence_len: Option<usize>,
 }
 
 #[derive(Default)]
@@ -63,6 +70,7 @@ pub struct AgentControl {
 
 pub struct AgentRuntime {
     config: Arc<AppConfig>,
+    http: reqwest::Client,
     tool_server: ToolServerHandle,
     _mcp: McpConnections,
     history: Mutex<Vec<(String, String)>>,
@@ -107,8 +115,15 @@ impl AgentRuntime {
             "LLM client configured"
         );
 
+        // 连接池跨轮复用：每轮新建 Client 会重做 DNS + TCP + TLS 握手。
+        let http = reqwest::Client::builder()
+            .timeout(timeout_duration(config.llm.timeout_s))
+            .build()
+            .context("failed to create LLM HTTP client")?;
+
         Ok(Self {
             config,
+            http,
             tool_server,
             _mcp: mcp,
             history: Mutex::new(Vec::new()),
@@ -116,7 +131,11 @@ impl AgentRuntime {
         })
     }
 
-    pub async fn run_turn(&self, message: &str) -> anyhow::Result<AgentTurnResult> {
+    pub async fn run_turn(
+        &self,
+        message: &str,
+        first_sentence_tx: Option<UnboundedSender<String>>,
+    ) -> anyhow::Result<AgentTurnResult> {
         {
             let mut control = self.control.lock().await;
             control.should_end = false;
@@ -124,7 +143,25 @@ impl AgentRuntime {
         }
 
         let prompt = self.prompt_with_history(message).await;
-        let text = self.prompt_once(prompt).await?;
+        let llm_started = Instant::now();
+        let (text, first_sentence_len) = match self.config.llm.protocol {
+            LlmProtocol::OpenAiChat => {
+                self.prompt_openai_streaming(prompt, first_sentence_tx)
+                    .await?
+            }
+            LlmProtocol::Anthropic => {
+                drop(first_sentence_tx);
+                let text = self.prompt_anthropic(self.http.clone(), prompt).await?;
+                (text, None)
+            }
+        };
+        let history_len = self.history.lock().await.len() as u64;
+        info!(
+            llm_ms = llm_started.elapsed().as_millis() as u64,
+            history_len,
+            first_sentence_len = first_sentence_len.unwrap_or(0) as u64,
+            "LLM_PROMPT"
+        );
 
         let control = self.control.lock().await;
         self.push_history(message, &text).await;
@@ -132,33 +169,32 @@ impl AgentRuntime {
             text,
             should_end: control.should_end,
             end_reason: control.end_reason.clone(),
+            first_sentence_len,
         })
     }
 
-    async fn prompt_once(&self, prompt: String) -> anyhow::Result<String> {
-        let http_client = reqwest::Client::builder()
-            .timeout(timeout_duration(self.config.llm.timeout_s))
-            .build()
-            .context("failed to create LLM HTTP client")?;
-
-        match self.config.llm.protocol {
-            LlmProtocol::OpenAiChat => self.prompt_openai(http_client, prompt).await,
-            LlmProtocol::Anthropic => self.prompt_anthropic(http_client, prompt).await,
-        }
-    }
-
-    async fn prompt_openai(
+    /// 流式版本：边收文本边检测首句边界，命中即通过 first_tx 抛出，
+    /// 让 main.rs 能立刻合成+播放第一句，同时继续接收剩余文本。
+    /// 工具调用轮次不触发首句（避免把"让我查一下"之类的过渡文本播出去）。
+    async fn prompt_openai_streaming(
         &self,
-        http_client: reqwest::Client,
         prompt: String,
-    ) -> anyhow::Result<String> {
+        first_tx: Option<UnboundedSender<String>>,
+    ) -> anyhow::Result<(String, Option<usize>)> {
         let client = openai::Client::builder()
             .api_key(self.config.llm.api_key.as_str())
             .base_url(self.config.llm.base_url.as_str())
-            .http_client(http_client)
+            .http_client(self.http.clone())
             .build()
             .context("failed to create OpenAI-compatible Rig client")?
             .completions_api();
+
+        let mut extra = openai_thinking_params(&self.config.llm.thinking.mode);
+        if self.config.llm.enable_search {
+            if let Some(map) = extra.as_object_mut() {
+                map.insert("enable_search".to_string(), Value::Bool(true));
+            }
+        }
 
         let agent = client
             .agent(self.config.llm.model.as_str())
@@ -166,11 +202,91 @@ impl AgentRuntime {
             .temperature(self.config.llm.temperature)
             .max_tokens(self.config.llm.max_tokens)
             .default_max_turns(3)
-            .additional_params(openai_thinking_params(&self.config.llm.thinking.mode))
+            .additional_params(extra)
             .tool_server_handle(self.tool_server.clone())
             .build();
 
-        Ok(agent.prompt(prompt).await?.trim().to_string())
+        let mut stream = agent.stream_prompt(prompt.clone()).await;
+        // 每次 provider 调用单独缓冲。工具轮的过渡文本（"让我查一下"之类）
+        // 不能混进最终答案，所以按调用边界归并；CompletionCall 在最后一次调用后
+        // 同样会发出，绝不能拿它清空已归并的 answer。
+        let mut attempt = String::new();
+        let mut answer = String::new();
+        let mut final_response_text: Option<String> = None;
+        let mut attempt_has_tool = false;
+        let mut tool_seen_ever = false;
+        let mut emitted_first_len: Option<usize> = None;
+        let ttft_started = Instant::now();
+        let mut first_token_logged = false;
+
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(MultiTurnStreamItem::StreamAssistantItem(content)) => match content {
+                    StreamedAssistantContent::Text(t) => {
+                        if !first_token_logged {
+                            info!(
+                                ttft_ms = ttft_started.elapsed().as_millis() as u64,
+                                "LLM_TTFT"
+                            );
+                            first_token_logged = true;
+                        }
+                        attempt.push_str(&t.text);
+                        if emitted_first_len.is_none() && !tool_seen_ever {
+                            if let Some(tx) = first_tx.as_ref() {
+                                if let Some(first) = first_sentence(&attempt) {
+                                    let _ = tx.send(first.clone());
+                                    emitted_first_len = Some(first.len());
+                                }
+                            }
+                        }
+                    }
+                    StreamedAssistantContent::ToolCall { .. }
+                    | StreamedAssistantContent::ToolCallDelta { .. } => {
+                        tool_seen_ever = true;
+                        attempt_has_tool = true;
+                    }
+                    _ => {}
+                },
+                Ok(MultiTurnStreamItem::CompletionCall(_)) => {
+                    // 记录每次调用的文本。工具轮的过渡语不参与，避免混进最终答案。
+                    if !attempt_has_tool && !attempt.trim().is_empty() {
+                        answer.clone_from(&attempt);
+                    }
+                    attempt.clear();
+                    attempt_has_tool = false;
+                }
+                Ok(MultiTurnStreamItem::FinalResponse(resp)) => {
+                    // 最终轮次文本的权威来源。工具轮的 CompletionCall 顺序不稳定，
+                    // 只靠增量累积会漏掉答案，这里以 FinalResponse 为准。
+                    final_response_text = Some(resp.response().to_string());
+                    break;
+                }
+                Ok(_) => {}
+                Err(err) => return Err(anyhow::anyhow!("stream error: {err}")),
+            }
+        }
+
+        if answer.is_empty() {
+            answer = attempt;
+        }
+
+        // 已抛出首句时，first_sentence_len 是按增量缓冲算的偏移，
+        // 必须沿用同一份原文，否则切片会串词；未抛首句则以 FinalResponse 为准。
+        let text = match (emitted_first_len, final_response_text) {
+            (Some(_), _) => answer.trim_end().to_string(),
+            (None, Some(resp)) if !resp.trim().is_empty() => resp,
+            (None, _) => answer.trim().to_string(),
+        };
+        if text.trim().is_empty() && emitted_first_len.is_none() {
+            drop(stream);
+            // 兜底：流式没拿到任何文本（provider 兼容性等），退回非流式重问一次。
+            // 宁可慢也不要不出声。
+            warn!("streaming returned empty text, falling back to blocking prompt");
+            let fallback = agent.prompt(prompt).await?.trim().to_string();
+            return Ok((fallback, None));
+        }
+
+        Ok((text, emitted_first_len))
     }
 
     async fn prompt_anthropic(
@@ -268,11 +384,61 @@ fn anthropic_thinking_params(mode: &LlmThinkingMode, budget_tokens: u64) -> Valu
     }
 }
 
+/// 从流式缓冲中切出第一句（含终止标点）。
+/// 触发条件：遇到句子终止符且首句长度 ≥ 4 字符，避免"嗯。"这类碎片被单独播出。
+/// 终止符：。！？；以及英文 . ! ? ; 和换行。
+fn first_sentence(buf: &str) -> Option<String> {
+    const MIN_CHARS: usize = 4;
+    let mut char_count = 0;
+    for (idx, ch) in buf.char_indices() {
+        char_count += 1;
+        let is_end = matches!(ch, '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';' | '\n');
+        if is_end && char_count >= MIN_CHARS {
+            let end = idx + ch.len_utf8();
+            return Some(buf[..end].to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{anthropic_thinking_params, openai_thinking_params};
+    use super::{anthropic_thinking_params, first_sentence, openai_thinking_params};
     use crate::config::LlmThinkingMode;
     use serde_json::json;
+
+    #[test]
+    fn first_sentence_cuts_at_chinese_terminator() {
+        assert_eq!(
+            first_sentence("量子计算利用叠加态。后面还没到"),
+            Some("量子计算利用叠加态。".to_string())
+        );
+    }
+
+    #[test]
+    fn first_sentence_waits_for_minimum_length() {
+        // 碎片不值得单独合成一条音频（每条 MP3 自带约 2s 首尾静音）。
+        assert_eq!(first_sentence("嗯。好的"), None);
+        assert_eq!(first_sentence("好的。"), None);
+        assert_eq!(
+            first_sentence("现在快五点了。"),
+            Some("现在快五点了。".to_string())
+        );
+    }
+
+    #[test]
+    fn first_sentence_offset_is_utf8_safe() {
+        let buf = "第一句话结束了。第二句";
+        let first = first_sentence(buf).expect("sentence");
+        // 偏移量必须落在字符边界上，main.rs 直接用它切片。
+        assert!(buf.is_char_boundary(first.len()));
+        assert_eq!(&buf[first.len()..], "第二句");
+    }
+
+    #[test]
+    fn first_sentence_none_without_terminator() {
+        assert_eq!(first_sentence("这句话还没有说完"), None);
+    }
 
     #[test]
     fn disables_thinking_for_anthropic_messages() {

@@ -1,4 +1,5 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use reqwest::Client;
@@ -11,6 +12,7 @@ use crate::config::{timeout_duration, AppConfig, WeatherConfig};
 pub struct WeatherService {
     config: Arc<AppConfig>,
     client: Client,
+    token: Arc<Mutex<Option<(String, u64)>>>,
 }
 
 impl WeatherService {
@@ -18,6 +20,7 @@ impl WeatherService {
         Self {
             config,
             client: Client::new(),
+            token: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -35,27 +38,30 @@ impl WeatherService {
             "agent.weather.qweather_url is empty"
         );
 
-        let (location, label) = if requested_location.is_empty() {
-            self.auto_ip_location(settings).await.unwrap_or_else(|err| {
+        let (location, label) = if !requested_location.is_empty() {
+            if looks_like_qweather_location(requested_location) {
                 (
-                    settings.default_location.clone(),
-                    format!("default location {} ({err})", settings.default_location),
+                    requested_location.to_string(),
+                    requested_location.to_string(),
                 )
-            })
-        } else if looks_like_qweather_location(requested_location) {
-            (
-                requested_location.to_string(),
-                requested_location.to_string(),
-            )
-        } else {
-            self.lookup_city(settings, requested_location)
+            } else {
+                self.lookup_city(settings, requested_location)
+                    .await
+                    .unwrap_or_else(|err| {
+                        (
+                            requested_location.to_string(),
+                            format!("{requested_location} ({err})"),
+                        )
+                    })
+            }
+        } else if !settings.default_location.trim().is_empty() {
+            // 设备出口常经代理，按 IP 定位会落到海外节点，因此优先使用配置的默认城市。
+            let fallback = settings.default_location.trim().to_string();
+            self.lookup_city(settings, &fallback)
                 .await
-                .unwrap_or_else(|err| {
-                    (
-                        requested_location.to_string(),
-                        format!("{requested_location} ({err})"),
-                    )
-                })
+                .with_context(|| format!("默认城市 {fallback} 解析失败"))?
+        } else {
+            self.auto_ip_location(settings).await?
         };
 
         let mut url = Url::parse(&settings.qweather_url)?;
@@ -74,16 +80,29 @@ impl WeatherService {
             .error_for_status()?
             .json::<Value>()
             .await?;
-        let latitude = data
-            .get("latitude")
-            .or_else(|| data.get("lat"))
-            .and_then(Value::as_f64);
-        let longitude = data
-            .get("longitude")
-            .or_else(|| data.get("lon"))
-            .and_then(Value::as_f64);
-        let (Some(lat), Some(lon)) = (latitude, longitude) else {
-            anyhow::bail!("IP location response does not contain latitude/longitude");
+        let (lat, lon) = match (
+            data.get("latitude")
+                .or_else(|| data.get("lat"))
+                .and_then(Value::as_f64),
+            data.get("longitude")
+                .or_else(|| data.get("lon"))
+                .and_then(Value::as_f64),
+        ) {
+            (Some(lat), Some(lon)) => (lat, lon),
+            // ipinfo 等服务的经纬度合并在 "loc": "lat,lon" 字段里。
+            _ => {
+                let loc = data
+                    .get("loc")
+                    .and_then(Value::as_str)
+                    .context("IP location response does not contain latitude/longitude")?;
+                let (lat, lon) = loc
+                    .split_once(',')
+                    .context("IP location loc field is not lat,lon")?;
+                (
+                    lat.trim().parse::<f64>()?,
+                    lon.trim().parse::<f64>()?,
+                )
+            }
         };
         let label = [
             data.get("city").and_then(Value::as_str),
@@ -134,12 +153,15 @@ impl WeatherService {
     }
 
     async fn fetch_json(&self, url: Url, settings: &WeatherConfig) -> anyhow::Result<Value> {
-        let response = self
+        let mut request = self
             .client
             .get(url)
-            .timeout(timeout_duration(settings.timeout_s))
-            .send()
-            .await?;
+            .timeout(timeout_duration(settings.timeout_s));
+        if !settings.jwt_kid.trim().is_empty() {
+            let token = self.qweather_token(settings)?;
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await?;
         let status = response.status();
         let text = response.text().await?;
         anyhow::ensure!(
@@ -149,6 +171,35 @@ impl WeatherService {
         );
         serde_json::from_str(&text)
             .with_context(|| format!("QWeather returned non-JSON body: {}", preview(&text)))
+    }
+
+    /// 生成并缓存和风天气 JWT（EdDSA），过期前 60s 自动续签。
+    fn qweather_token(&self, settings: &WeatherConfig) -> anyhow::Result<String> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before unix epoch")?
+            .as_secs();
+        if let Some((token, expires_at)) = self.token.lock().unwrap().as_ref() {
+            if *expires_at > now + 60 {
+                return Ok(token.clone());
+            }
+        }
+        let pem = std::fs::read(&settings.jwt_key_path)
+            .with_context(|| format!("failed to read qweather private key {}", settings.jwt_key_path))?;
+        let key = jsonwebtoken::EncodingKey::from_ed_pem(&pem)
+            .context("invalid qweather Ed25519 private key")?;
+        let expires_at = now + settings.jwt_ttl_s.max(60);
+        let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
+        header.kid = Some(settings.jwt_kid.clone());
+        let claims = json!({
+            "iss": settings.jwt_iss,
+            "sub": settings.jwt_sub,
+            "iat": now.saturating_sub(30),
+            "exp": expires_at,
+        });
+        let token = jsonwebtoken::encode(&header, &claims, &key)?;
+        *self.token.lock().unwrap() = Some((token.clone(), expires_at));
+        Ok(token)
     }
 }
 

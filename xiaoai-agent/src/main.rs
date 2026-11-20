@@ -17,11 +17,12 @@ mod weather;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
 use clap::Parser;
 use tokio::sync::mpsc;
+use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use tracing::{error, info, warn};
@@ -29,7 +30,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::agent::AgentRuntime;
 use crate::airplay::AirPlayService;
-use crate::asr::AsrClient;
+use crate::asr::{AsrClient, RealtimeAsrSession};
 use crate::capture::{
     record_utterance, record_utterance_server_vad_streaming, record_utterance_streaming,
 };
@@ -52,6 +53,9 @@ struct Cli {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
+        .with_timer(tracing_subscriber::fmt::time::ChronoLocal::new(
+            "%Y-%m-%dT%H:%M:%S%.6f%:z".to_string(),
+        ))
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
@@ -77,6 +81,11 @@ async fn main() -> anyhow::Result<()> {
     let mut active_session: Option<ActiveSession> = None;
     let mut session_check = interval(Duration::from_millis(250));
     session_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    // 上一轮回答结束的时刻。dialog_continuous 关闭后每句话都是新的 wakeup 事件，
+    // 若无条件清空 history，多轮对话的上下文永远为空。只有间隔超过 idle 超时
+    // 才视为新会话。
+    let last_answer_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
 
     loop {
         tokio::select! {
@@ -108,7 +117,15 @@ async fn main() -> anyhow::Result<()> {
                             device.abort_current_output().await;
                         }
                         cleanup_turn_leds(&device, &config.device).await;
-                        agent.reset_session("wake keyword").await;
+                        // 20s 内再次唤醒视为同一段对话，保留历史；超时才重置。
+                        let within_session = last_answer_at
+                            .lock()
+                            .await
+                            .map(|at| at.elapsed().as_secs_f64() < config.runtime.session_idle_timeout_s)
+                            .unwrap_or(false);
+                        if !within_session {
+                            agent.reset_session("wake keyword").await;
+                        }
 
                         let state = TurnState {
                             config: config.clone(),
@@ -117,6 +134,7 @@ async fn main() -> anyhow::Result<()> {
                             agent: agent.clone(),
                             music: music.clone(),
                             airplay: airplay.clone(),
+                            last_answer_at: last_answer_at.clone(),
                         };
                         let (followup_tx, followup_rx) = mpsc::channel(2);
                         let handle = speech_handle.clone();
@@ -185,6 +203,7 @@ struct TurnState {
     agent: Arc<AgentRuntime>,
     music: Arc<MusicService>,
     airplay: AirPlayService,
+    last_answer_at: Arc<Mutex<Option<Instant>>>,
 }
 
 async fn reject_orphaned_turn(mut turn: SpeechTurn, speech: &SpeechHandle) {
@@ -232,21 +251,47 @@ async fn run_session(
     let idle_timeout =
         Duration::from_secs_f64(state.config.runtime.session_idle_timeout_s.max(1.0));
 
+    let mut answer_done_at: Option<Instant> = None;
+    // 上一轮 TTS 播放期间预留的流式 ASR 连接。设备上建连约 1.7s，
+    // 播放耗时足够，提前建好就能把这 1.7s 从首声里抹掉。
+    let prewarm_slot: Arc<Mutex<Option<RealtimeAsrSession>>> = Arc::new(Mutex::new(None));
+
+    let mut round = 0_u32;
     loop {
         let turn_id = turn.id();
+        // 只有唤醒后的第一轮才屏蔽开头音频；后续追问轮到用户时应答音已结束。
+        let mut capture_config = state.config.capture.clone();
+        if round > 0 {
+            capture_config.wake_guard_ms = 0;
+        }
+        round += 1;
         active_turn_id.store(turn_id, Ordering::Relaxed);
+        if let Some(done_at) = answer_done_at.take() {
+            // Dead air between the end of the previous answer and the moment the
+            // next stream is ready to capture; part of the perceived slowness.
+            info!(
+                turn_id,
+                gap_ms = done_at.elapsed().as_millis() as u64,
+                "LATENCY_FOLLOWUP_GAP"
+            );
+        }
+        let turn_started = Instant::now();
+        let mut asr_ms = 0_u128;
         state.device.show_led(led.led_listening).await;
         let device_for_speech = state.device.clone();
-        let maybe_stream = match state
-            .asr
-            .start_streaming_transcription(state.config.capture.sample_rate)
-            .await
-        {
-            Ok(stream) => stream,
-            Err(err) => {
-                speak_service_error(&state.device, led, ASR_SERVICE_ERROR_PROMPT).await;
-                return Err(err.context("ASR failed after retries"));
-            }
+        let maybe_stream = match prewarm_slot.lock().await.take() {
+            Some(session) => Some(session),
+            None => match state
+                .asr
+                .start_streaming_transcription(state.config.capture.sample_rate)
+                .await
+            {
+                Ok(stream) => stream,
+                Err(err) => {
+                    speak_service_error(&state.device, led, ASR_SERVICE_ERROR_PROMPT).await;
+                    return Err(err.context("ASR failed after retries"));
+                }
+            },
         };
         let text = if let Some(mut stream) = maybe_stream {
             if stream.server_vad_enabled() {
@@ -255,7 +300,7 @@ async fn run_session(
                 let led_user_speaking = led.led_user_speaking;
                 let led_thinking = led.led_thinking;
                 match record_utterance_server_vad_streaming(
-                    state.config.capture.clone(),
+                    capture_config.clone(),
                     idle_timeout,
                     &mut turn,
                     &mut stream,
@@ -294,7 +339,7 @@ async fn run_session(
                 let appender_for_reject = appender.clone();
                 let led_user_speaking = led.led_user_speaking;
                 let _pcm = match record_utterance_streaming(
-                    state.config.capture.clone(),
+                    capture_config.clone(),
                     idle_timeout,
                     &mut turn,
                     move || {
@@ -329,8 +374,12 @@ async fn run_session(
                 };
 
                 state.device.show_led(led.led_thinking).await;
+                let asr_started = Instant::now();
                 match stream.commit_and_transcribe().await {
-                    Ok(text) => text,
+                    Ok(text) => {
+                        asr_ms = asr_started.elapsed().as_millis();
+                        text
+                    }
                     Err(err) => {
                         speak_service_error(&state.device, led, ASR_SERVICE_ERROR_PROMPT).await;
                         return Err(err.context("ASR failed after retries"));
@@ -339,7 +388,7 @@ async fn run_session(
             }
         } else {
             let pcm =
-                match record_utterance(state.config.capture.clone(), idle_timeout, &mut turn, {
+                match record_utterance(capture_config.clone(), idle_timeout, &mut turn, {
                     let led_user_speaking = led.led_user_speaking;
                     move || {
                         let device = device_for_speech.clone();
@@ -361,12 +410,16 @@ async fn run_session(
                 };
 
             state.device.show_led(led.led_thinking).await;
+            let asr_started = Instant::now();
             match state
                 .asr
                 .transcribe_pcm(&pcm, state.config.capture.sample_rate)
                 .await
             {
-                Ok(text) => text,
+                Ok(text) => {
+                    asr_ms = asr_started.elapsed().as_millis();
+                    text
+                }
                 Err(err) => {
                     speak_service_error(&state.device, led, ASR_SERVICE_ERROR_PROMPT).await;
                     return Err(err.context("ASR failed after retries"));
@@ -381,20 +434,77 @@ async fn run_session(
             state.agent.reset_session("empty ASR result").await;
             return Ok(());
         }
+        let capture_asr_ms = turn_started.elapsed().as_millis();
         info!("USER_ASR text={command}");
 
-        let reply = match state.agent.run_turn(command).await {
+        let llm_started = Instant::now();
+        // 首句 TTS 与 LLM 流式并行：agent 命中首句边界就通过 channel 抛过来，
+        // 这里的 task 立刻合成+播放，不等整段生成完。
+        let (first_tx, mut first_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let device_first = state.device.clone();
+        let led_speaking_first = led.led_speaking;
+        let first_play = tokio::spawn(async move {
+            if let Some(first) = first_rx.recv().await {
+                device_first.show_led(led_speaking_first).await;
+                let t0 = Instant::now();
+                if let Err(err) = device_first.speak(&first).await {
+                    warn!("first-sentence TTS failed: {err:?}");
+                }
+                Some(t0.elapsed().as_millis() as u64)
+            } else {
+                None
+            }
+        });
+        let reply = match state.agent.run_turn(command, Some(first_tx)).await {
             Ok(reply) => reply,
             Err(err) => {
+                let _ = first_play.await;
                 speak_service_error(&state.device, led, LLM_SERVICE_ERROR_PROMPT).await;
                 return Err(err.context("LLM failed after retries"));
             }
         };
+        let llm_ms = llm_started.elapsed().as_millis() as u64;
         state.device.shut_led(led.led_thinking).await;
-        if !reply.text.trim().is_empty() {
+
+        let first_play_ms = first_play.await.unwrap_or(None);
+        // TTS 播放要 5-10s，足够在后台建好下一轮的流式 ASR 连接。
+        {
+            let slot = prewarm_slot.clone();
+            let asr = state.asr.clone();
+            let sample_rate = state.config.capture.sample_rate;
+            tokio::spawn(async move {
+                if let Ok(Some(session)) = asr.start_streaming_transcription(sample_rate).await {
+                    // 覆盖旧连接：旧的若已闲置会被 drop 并关闭。
+                    *slot.lock().await = Some(session);
+                }
+            });
+        }
+        let tts_started = Instant::now();
+        let mut tts_ms = first_play_ms.unwrap_or(0);
+        if let Some(first_len) = reply.first_sentence_len {
+            // 首句已播，播放剩余部分。
+            let rest = reply.text.get(first_len..).unwrap_or("").trim();
+            if !rest.is_empty() {
+                state.device.show_led(led.led_speaking).await;
+                state.device.speak(rest).await?;
+            }
+        } else if !reply.text.trim().is_empty() {
             state.device.show_led(led.led_speaking).await;
             state.device.speak(&reply.text).await?;
         }
+        tts_ms += tts_started.elapsed().as_millis() as u64;
+        answer_done_at = Some(Instant::now());
+        *state.last_answer_at.lock().await = answer_done_at;
+        info!(
+            turn_id,
+            capture_ms = capture_asr_ms.saturating_sub(asr_ms) as u64,
+            asr_ms = asr_ms as u64,
+            llm_ms,
+            tts_ms,
+            tts_chars = reply.text.chars().count() as u64,
+            total_ms = turn_started.elapsed().as_millis() as u64,
+            "TURN_LATENCY"
+        );
         if reply.should_end {
             info!("agent ended conversation: {}", reply.end_reason);
             speech.finish_dialog(turn_id).await?;
