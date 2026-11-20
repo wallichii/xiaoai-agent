@@ -429,11 +429,12 @@ impl Tool for EndConversation {
 #[derive(Clone)]
 pub struct ManageAlarm {
     config: Arc<AppConfig>,
+    countdown: Arc<crate::countdown::CountdownManager>,
 }
 
 impl ManageAlarm {
-    pub fn new(config: Arc<AppConfig>) -> Self {
-        Self { config }
+    pub fn new(config: Arc<AppConfig>, countdown: Arc<crate::countdown::CountdownManager>) -> Self {
+        Self { config, countdown }
     }
 }
 
@@ -568,7 +569,7 @@ async fn alarm_ubus(method: &str, payload: &Value) -> Result<Value, ToolCallErro
 
 /// query 在列表为空时返回 code=1002（不是错误），统一折算成空列表。
 /// type=alarm 返回闹钟，type=timer 返回倒计时。
-async fn alarm_query_list(kind: &str) -> Result<Vec<Value>, ToolCallError> {
+pub(crate) async fn alarm_query_list(kind: &str) -> Result<Vec<Value>, ToolCallError> {
     let payload = serde_json::to_string(&json!({ "type": kind }))
         .map_err(|e| ToolCallError(format!("序列化参数失败: {e}")))?;
     let output = Command::new("/bin/ubus")
@@ -715,9 +716,14 @@ impl Tool for ManageAlarm {
                     "time_reminder": "",
                 });
                 let value = alarm_ubus("create", &payload).await?;
+                let id = extract_alarm_id(&value);
+                let label = args.label.clone().unwrap_or_default();
+                if let Some(id) = id.as_deref() {
+                    self.countdown.add(id, timestamp, &label).await;
+                }
                 Ok(as_json_text(json!({
                     "code": 0,
-                    "id": extract_alarm_id(&value),
+                    "id": id,
                     "seconds": seconds,
                     "ends_at": format_clock(timestamp, &tz),
                 })))
@@ -790,6 +796,9 @@ impl Tool for ManageAlarm {
                     "alarm"
                 };
                 let value = alarm_ubus(action, &json!({"type": kind, "id": id})).await?;
+                if kind == "timer" {
+                    self.countdown.remove(id).await;
+                }
                 Ok(as_json_text(json!({
                     "code": value.get("code").cloned().unwrap_or(json!(0)),
                     "action": action,

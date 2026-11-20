@@ -90,11 +90,15 @@ impl AgentRuntime {
         music: Arc<MusicService>,
     ) -> anyhow::Result<Self> {
         let control = Arc::new(Mutex::new(AgentControl::default()));
+        // 倒计时守护任务：负责阶段性播报和最后一分钟滴答声。
+        let countdown = Arc::new(crate::countdown::CountdownManager::new(device.clone()));
+        countdown.spawn();
+        countdown.restore().await;
         let tool_server = ToolServer::new()
             .tool(GetCurrentTime::new(config.clone()))
             .tool(GetWeather::new(config.clone()))
             .tool(WebSearch::new(config.clone()))
-            .tool(ManageAlarm::new(config.clone()))
+            .tool(ManageAlarm::new(config.clone(), countdown))
             .tool(EndConversation::new(control.clone()))
             .tool(SearchMusic::new(music.clone()))
             .tool(RequestMusicLoginCode::new(music.clone()))

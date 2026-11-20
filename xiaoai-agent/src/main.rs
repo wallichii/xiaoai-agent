@@ -4,6 +4,7 @@ mod asr;
 mod base;
 mod capture;
 mod config;
+mod countdown;
 mod device;
 mod mcp;
 mod mcp_legacy_sse;
