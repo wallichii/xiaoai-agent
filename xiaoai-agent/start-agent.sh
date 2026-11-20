@@ -42,6 +42,19 @@ fail() {
     return 1
 }
 
+# 接管语音链路后这些固件服务不再需要，停掉可给 agent 和 TTS 腾出约 5MB 内存
+# （设备总内存只有 118MB，内核常态因高阶分配失败触发 OOM）。根文件系统是只读
+# squashfs，/etc/init.d/* disable 无效，所以每次启动都重新停止；
+# 需要恢复时手动执行 /etc/init.d/<name> start。
+IDLE_SERVICES="messagingagent mibt_mesh voip"
+
+reclaim_idle_services() {
+    for service in $IDLE_SERVICES; do
+        [ -x "/etc/init.d/$service" ] || continue
+        "/etc/init.d/$service" stop >/dev/null 2>&1 || true
+    done
+}
+
 pid_is_running() {
     [ -f "$PID_FILE" ] || return 1
     pid=$(cat "$PID_FILE" 2>/dev/null) || return 1
@@ -396,6 +409,8 @@ start_agent() {
     fi
     rm -f "$PID_FILE"
 
+    # 先释放内存再展开 7.6MB 的镜像：展开瞬间的峰值本身就是一次 OOM 诱因。
+    reclaim_idle_services
     expand_agent_image || fail "failed to expand the agent image: $AGENT_IMAGE" || return 1
     [ -x "$AGENT_BIN" ] || fail "agent binary is not executable: $AGENT_BIN" || return 1
     [ -r "$AGENT_CONFIG" ] || fail "agent config is not readable: $AGENT_CONFIG" || return 1
