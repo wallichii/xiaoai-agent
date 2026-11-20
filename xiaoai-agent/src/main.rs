@@ -96,6 +96,7 @@ async fn main() -> anyhow::Result<()> {
                 match event {
                     SpeechServiceEvent::Registered { vendor, codec } => {
                         info!(vendor, codec = codec.as_deref().unwrap_or("pcm16"), "speech frontend registered");
+                        protect_mipns_from_oom();
                     }
                     SpeechServiceEvent::Fatal(message) => anyhow::bail!(message),
                     SpeechServiceEvent::Turn(turn) if turn.activation().is_wakeup() => {
@@ -211,6 +212,36 @@ async fn reject_orphaned_turn(mut turn: SpeechTurn, speech: &SpeechHandle) {
     let turn_id = turn.id();
     let _ = turn.stop_capture().await;
     let _ = speech.finish_dialog(turn_id).await;
+}
+
+/// 让原生语音前端免疫 OOM。
+///
+/// 设备总内存只有 118MB，常态空闲不足 10MB。内核遇到高阶分配失败时会挑
+/// RSS 最大的进程献祭，实测反复选中 mipns-xiaomi（11MB）：它一死唤醒词通路
+/// 立刻失效，用户表现为"喊小爱同学没反应"。mipns 是麦克风通路的唯一所有者、
+/// 也没有自愈机制，而 agent 有 launcher 看门狗兜底，所以给 mipns 最低的
+/// OOM 权重，让内核改挑能自动重启的进程。
+fn protect_mipns_from_oom() {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        warn!("cannot scan /proc to protect mipns from OOM");
+        return;
+    };
+    for entry in entries.flatten() {
+        let pid = entry.file_name();
+        let pid = pid.to_string_lossy().to_string();
+        if !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+        let comm = comm.trim().to_string();
+        if !comm.starts_with("mipns") {
+            continue;
+        }
+        match std::fs::write(entry.path().join("oom_score_adj"), "-900") {
+            Ok(()) => info!(pid, %comm, "protected the native speech frontend from OOM"),
+            Err(err) => warn!(pid, %comm, %err, "failed to set oom_score_adj for mipns"),
+        }
+    }
 }
 
 async fn run_turn(
