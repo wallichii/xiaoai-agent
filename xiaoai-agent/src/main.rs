@@ -72,6 +72,7 @@ async fn main() -> anyhow::Result<()> {
     let device = Device::new(config.device.clone());
     let asr = AsrClient::new(config.asr.clone())?;
     let music = Arc::new(MusicService::new(config.clone(), device.clone())?);
+    Arc::clone(&music).spawn_qq_keepalive();
     let airplay = AirPlayService::start(config.airplay.clone()).await?;
     let agent = Arc::new(AgentRuntime::new(config.clone(), device.clone(), music.clone()).await?);
 

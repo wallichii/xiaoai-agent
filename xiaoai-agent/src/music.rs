@@ -8,7 +8,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Mutex;
-use tracing::warn;
+use tracing::{error, info, warn};
 use url::Url;
 
 use crate::config::{require_music_enabled, timeout_duration, AppConfig};
@@ -906,6 +906,89 @@ impl MusicService {
             anyhow::bail!("今天的每日推荐暂时没有歌曲，请稍后再试");
         }
         Ok(songs)
+    }
+
+    /// 主动续期 QQ 服务端会话。会话真实 TTL 由上游决定（实测 3 天），只有进入
+    /// 到期前几小时才会真正轮换，其余调用是 200 空操作。会话一旦过期就会被服务
+    /// 端清理，只能人工重新扫码，所以必须后台定时保活，不能只在播放请求时顺带做。
+    pub async fn refresh_qq_session(&self) -> anyhow::Result<()> {
+        let base = self.config.music.qq.api_base_url.trim_end_matches('/');
+        let mut url = Url::parse(base)
+            .with_context(|| format!("music.qq.api_base_url 不是合法地址：{base}"))?;
+        url.set_path("/login/refresh");
+        let session = self.config.music.qq.session.trim();
+        let mut request = self
+            .client
+            .post(url)
+            .timeout(timeout_duration(self.config.music.qq.timeout_s));
+        if !session.is_empty() {
+            request = request.header("x-qq-session", session);
+        }
+        let response = request.send().await.with_context(|| {
+            format!("无法连接 QQ 音乐服务 {base}，请检查 music.qq.api_base_url")
+        })?;
+        let status = response.status();
+        let body = response.json::<Value>().await.unwrap_or(Value::Null);
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            || body.get("code").and_then(Value::as_i64) == Some(401)
+        {
+            anyhow::bail!(
+                "QQ 会话已过期，需要在 QQ 音乐服务上重新扫码登录并更新 agent.yaml 的 music.qq.session"
+            );
+        }
+        anyhow::ensure!(
+            status.is_success(),
+            "QQ 会话续期返回异常状态（HTTP {}）",
+            status.as_u16()
+        );
+        let code = body.get("code").and_then(Value::as_i64).unwrap_or(200);
+        if code != 0 && code != 200 {
+            let message = body
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("请求失败");
+            anyhow::bail!("QQ 会话续期失败 {code}：{message}");
+        }
+        let data = body.get("data").cloned().unwrap_or(Value::Null);
+        let rotated = data
+            .get("rotated")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        match data.get("expiresAt").and_then(|value| value.as_i64()) {
+            Some(expires_at_ms) => {
+                let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(expires_at_ms)
+                    .map(|moment| {
+                        moment
+                            .with_timezone(&chrono::Local)
+                            .format("%Y-%m-%d %H:%M")
+                            .to_string()
+                    })
+                    .unwrap_or_else(|| expires_at_ms.to_string());
+                info!(expires_at = %expires_at, rotated, "QQ 会话保活成功");
+            }
+            None => info!(rotated, "QQ 会话保活成功"),
+        }
+        Ok(())
+    }
+
+    /// 每小时保活一次 QQ 会话，启动时立即执行一次。未启用 qq provider 或未配置
+    /// session 时不启动。续期失败只记录日志，等下一轮重试，不影响其它功能。
+    pub fn spawn_qq_keepalive(self: Arc<Self>) {
+        let music = &self.config.music;
+        if !music.enabled || music.provider.trim() != "qq" || music.qq.session.trim().is_empty() {
+            return;
+        }
+        let service = Arc::clone(&self);
+        tokio::spawn(async move {
+            // interval 的第一次 tick 立即返回，因此启动时就完成一次续期检查。
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3600));
+            loop {
+                ticker.tick().await;
+                if let Err(err) = service.refresh_qq_session().await {
+                    error!("QQ 会话保活失败：{err:#}");
+                }
+            }
+        });
     }
 
     async fn netease_request(
