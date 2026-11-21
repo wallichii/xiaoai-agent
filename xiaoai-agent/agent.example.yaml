@@ -62,18 +62,54 @@ asr:
       threshold: 0.5
 
 llm:
-  # anthropic or open_ai_chat
-  protocol: anthropic
-  base_url: https://api.openai.com/v1
-  api_key: EMPTY
-  model: gpt-5.4-mini
-  timeout_s: 10
+  # 厂商预设，只用于填 base_url 的默认值；留空表示不启用。
+  # 显式写了 base_url 时以 base_url 为准，所以预设可以和自建网关、代理混用。
+  # 未识别的名字会在启动时直接报错，不会静默退回默认地址。
+  # 这些厂商的 Chat Completions 都是 OpenAI 兼容协议，差异只在接入点。
+  #
+  #   provider      接入点
+  #   dashscope     https://dashscope.aliyuncs.com/compatible-mode/v1
+  #                 (别名 qwen / tongyi / bailian)
+  #   deepseek      https://api.deepseek.com
+  #                 anthropic: https://api.deepseek.com/anthropic
+  #   moonshot      https://api.moonshot.cn/v1        (别名 kimi)
+  #   zhipu         https://open.bigmodel.cn/api/paas/v4
+  #                 (别名 glm / bigmodel)
+  #                 anthropic: https://open.bigmodel.cn/api/anthropic
+  #   ark           https://ark.cn-beijing.volces.com/api/v3
+  #                 (别名 volc / volces / doubao / volcengine)
+  #                 Coding Plan 用户必须显式改写 base_url 为
+  #                 https://ark.cn-beijing.volces.com/api/coding/v3，用 /api/v3 会额外计费
+  #   hunyuan       https://tokenhub.tencentmaas.com/v1   (别名 tencent)
+  #   qianfan       https://qianfan.baidubce.com/v2       (别名 baidu)
+  #   minimax       https://api.minimax.cn/v1
+  #                 anthropic: https://api.minimax.cn/anthropic
+  #                 （海外站是 api.minimax.io，需显式覆盖）
+  #
+  # qianfan 与 minimax 的域名按文档核对，未在设备上实测；不通就显式覆盖 base_url。
+  # 模型 ID 变化太快，预设不代填，一律显式配置。
+  provider: dashscope
+  # open_ai_chat (别名 openai / chat_completions) 或 anthropic
+  protocol: open_ai_chat
+  # 留空即用上面预设的地址。
+  # base_url: https://dashscope.aliyuncs.com/compatible-mode/v1
+  # 支持 ${VAR} 引用环境变量，密钥不要落盘。
+  api_key: ${LLM_API_KEY}
+  model: qwen-plus
+  # 流式块间空闲超时（秒）：最长多少秒收不到任何流式数据算停滞，
+  # 不是单请求总时长。开启 enable_search 时服务端搜索也计入首包等待，建议 ≥30。
+  # Anthropic 等非流式协议没有块间概念，按单请求总时长生效。
+  timeout_s: 30
   max_tokens: 300
   temperature: 0.5
   thinking:
     # auto, disabled, or enabled. Anthropic enabled mode also uses budget_tokens.
+    # disabled/enabled 在 open_ai_chat 下发的是 DashScope 风格参数
+    # （enable_thinking / chat_template_kwargs），其他厂商若返回 400 就改回 auto。
     mode: disabled
     budget_tokens: 1024
+  # 服务端联网搜索开关，只对 open_ai_chat 的 DashScope 生效。
+  enable_search: false
 
 agent:
   timezone: Asia/Shanghai
@@ -84,9 +120,28 @@ agent:
     timeout_s: 5
   web_search:
     enabled: false
+    # 后端选择：
+    #   qwen      千问 Responses API 的 web_search 工具，复用 llm.base_url / llm.api_key；
+    #             由子模型先总结，实测单次 15-22s，最慢。
+    #   volc      豆包搜索 Custom 版，只要原始条目，带 PublishTime 和权威度。
+    #   aliyun    阿里云 IQS 通用搜索（UnifiedSearch），只要原始条目，带 publishedTime。
+    #             用的是 IQS 控制台的 API Key，不是阿里云 AccessKey。
+    #   deepseek  DeepSeek 自研搜索接口，字段最全：summary、UTC date、authority、rerank_score。
+    #   tavily    Tavily。
+    # volc / aliyun / deepseek / tavily 都从下面的 api_key 取密钥。
+    backend: tavily
+    qwen_model: qwen3.7-plus
     tavily_url: https://api.tavily.com/search
+    volc_url: https://open.feedcoopapi.com/search_api/web_search
+    aliyun_url: https://cloud-iqs.aliyuncs.com/search/unified
+    # Generic 返回 10 条；CNLiteBasic 支持 1-50 条；GenericAdvanced 收费。
+    aliyun_engine: Generic
+    deepseek_url: https://api.deepseek.com/v1/tools/search
     api_key: ""
-    timeout_s: 10
+    # qwen 单次 15-22s；IQS 服务端超时固定 5s，volc/deepseek 通常 1s 内。
+    timeout_s: 45
+    # 各后端解释不同：volc 5-10、deepseek 5-50、tavily 1-10；aliyun 不读该值，
+    # 条数由 aliyun_engine 决定（Generic 默认 10 条）。
     max_results: 3
     search_depth: basic
 

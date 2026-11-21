@@ -1,7 +1,9 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use chrono::{Datelike, Utc};
+use chrono_tz::Tz;
 use futures::StreamExt;
 use rig_core::agent::MultiTurnStreamItem;
 use rig_core::client::CompletionClient;
@@ -29,7 +31,10 @@ pub const SPEAKER_AGENT_INSTRUCTIONS: &str = concat!(
     "不要使用 Markdown，不要列太长的清单。",
     "当用户询问当前时间、日期、天气或预报时，必须调用工具获得实时信息。",
     "当用户询问新闻、最近发生的事、实时资料，或明确要求上网搜索时，必须调用 web_search 工具。",
+    "调用 web_search 时查询词写成「城市+机构全称+主题」的短实体词，别写成整句话；",
     "基于搜索结果回答时，要简短说明信息来源；搜索结果不足或互相矛盾时，要说明无法确认。",
+    "搜索结果带发布日期时要用它核对年份，年份和用户问的年份对不上的结果不要当成答案；",
+    "没有任何结果能对上用户问的年份时，直接说明只找得到哪一年的数据。",
     "当用户要设置、查询、修改或取消闹钟时，必须调用 manage_alarm 工具。",
     "设置闹钟用 create 并给 time 和 repeat；查询用 query；取消或开关闹钟先 query 拿到 id 再 delete/open/close；",
     "用户说倒计时、计时器、\"X分钟后提醒我\"时，用 manage_alarm 的 countdown 并把时间换算成秒（如 10 分钟=600）；",
@@ -57,6 +62,35 @@ pub const SPEAKER_AGENT_INSTRUCTIONS: &str = concat!(
     "如果工具返回错误或信息不足，要坦率说明无法确认。"
 );
 
+/// 每轮动态拼出 preamble。模型本身不知道今天几号：训练截止点会让「26年」这种简写
+/// 年份被理解成过去的年份，于是要么不搜索、要么用错年份去搜，返回旧数据。
+/// 只在启动时算一次会随开机天数过期，因此必须在构造 agent 时实时取值。
+fn agent_preamble(timezone: &str) -> String {
+    let tz: Tz = timezone.trim().parse().unwrap_or(chrono_tz::Asia::Shanghai);
+    let now = Utc::now().with_timezone(&tz);
+    let weekday = [
+        "星期一",
+        "星期二",
+        "星期三",
+        "星期四",
+        "星期五",
+        "星期六",
+        "星期日",
+    ][now.weekday().num_days_from_monday() as usize];
+    format!(
+        "{base}今天是 {year} 年 {month} 月 {day} 日（{weekday}）。\
+         用户说今年、去年、明年，或「{yy}年」这类两位数简写年份时，先按今天换算成完整年份；\
+         询问带年份的考试成绩、录取分数线、排名等有时效的资料时，必须调用 web_search，\
+         并把换算后的完整年份写进查询词。",
+        base = SPEAKER_AGENT_INSTRUCTIONS,
+        year = now.format("%Y"),
+        month = now.format("%m"),
+        day = now.format("%d"),
+        weekday = weekday,
+        yy = now.format("%y"),
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct AgentTurnResult {
     pub text: String,
@@ -76,6 +110,8 @@ pub struct AgentControl {
 pub struct AgentRuntime {
     config: Arc<AppConfig>,
     http: reqwest::Client,
+    /// 只给阻塞请求（Anthropic 协议、流式空回退）用的 client，带单请求总超时。
+    http_blocking: reqwest::Client,
     tool_server: ToolServerHandle,
     _mcp: McpConnections,
     history: Mutex<Vec<(String, String)>>,
@@ -129,14 +165,27 @@ impl AgentRuntime {
         );
 
         // 连接池跨轮复用：每轮新建 Client 会重做 DNS + TCP + TLS 握手。
+        // 这里刻意不设 reqwest 级 `.timeout()`：它覆盖到响应体全部读完，会把
+        // 思考模型或 enable_search 服务端搜索的正常长流式回答从中间掐断。
+        // 拨号停滞由 connect_timeout 兜底；模型侧不发包由流式循环的块间超时兜底，
+        // 工具调用间隔由各工具自己的 timeout_s 兜底。
         let http = reqwest::Client::builder()
-            .timeout(timeout_duration(config.llm.timeout_s))
+            .connect_timeout(Duration::from_secs(10))
             .build()
             .context("failed to create LLM HTTP client")?;
+        // 非流式路径没有块间循环兜底：Anthropic 协议和流式空回退都是一次阻塞请求。
+        // 对阻塞请求，client 级 timeout 正好等于「单请求总时长」，而工具是在请求之间
+        // 执行的，不受它影响。没有这层，服务端接受连接却不回包会让整轮无限挂起。
+        let http_blocking = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(timeout_duration(config.llm.timeout_s))
+            .build()
+            .context("failed to create blocking LLM HTTP client")?;
 
         Ok(Self {
             config,
             http,
+            http_blocking,
             tool_server,
             _mcp: mcp,
             history: Mutex::new(Vec::new()),
@@ -164,7 +213,9 @@ impl AgentRuntime {
             }
             LlmProtocol::Anthropic => {
                 drop(first_sentence_tx);
-                let text = self.prompt_anthropic(self.http.clone(), prompt).await?;
+                let text = self
+                    .prompt_anthropic(self.http_blocking.clone(), prompt)
+                    .await?;
                 (text, None)
             }
         };
@@ -173,17 +224,31 @@ impl AgentRuntime {
             llm_ms = llm_started.elapsed().as_millis() as u64,
             history_len,
             first_sentence_len = first_sentence_len.unwrap_or(0) as u64,
+            reply = %text,
             "LLM_PROMPT"
         );
 
-        let control = self.control.lock().await;
+        // 先写历史、后取 control 锁：反过来的话整次 history 写入都握着 control 锁，
+        // 轮内想要设 should_end 的控制工具会被排在锁后面。
         self.push_history(message, &text).await;
+        let control = self.control.lock().await;
         Ok(AgentTurnResult {
             text,
             should_end: control.should_end,
             end_reason: control.end_reason.clone(),
             first_sentence_len,
         })
+    }
+
+    /// 同一套 api_key / base_url，只换 http client：流式用无总超时的，阻塞式用带总超时的。
+    fn openai_client(&self, http: reqwest::Client) -> anyhow::Result<openai::CompletionsClient> {
+        Ok(openai::Client::builder()
+            .api_key(self.config.llm.api_key.as_str())
+            .base_url(self.config.llm.base_url.as_str())
+            .http_client(http)
+            .build()
+            .context("failed to create OpenAI-compatible Rig client")?
+            .completions_api())
     }
 
     /// 流式版本：边收文本边检测首句边界，命中即通过 first_tx 抛出，
@@ -194,13 +259,7 @@ impl AgentRuntime {
         prompt: String,
         first_tx: Option<UnboundedSender<String>>,
     ) -> anyhow::Result<(String, Option<usize>)> {
-        let client = openai::Client::builder()
-            .api_key(self.config.llm.api_key.as_str())
-            .base_url(self.config.llm.base_url.as_str())
-            .http_client(self.http.clone())
-            .build()
-            .context("failed to create OpenAI-compatible Rig client")?
-            .completions_api();
+        let client = self.openai_client(self.http.clone())?;
 
         let mut extra = openai_thinking_params(&self.config.llm.thinking.mode);
         if self.config.llm.enable_search {
@@ -211,13 +270,13 @@ impl AgentRuntime {
 
         let agent = client
             .agent(self.config.llm.model.as_str())
-            .preamble(SPEAKER_AGENT_INSTRUCTIONS)
+            .preamble(&agent_preamble(&self.config.agent.timezone))
             .temperature(self.config.llm.temperature)
             .max_tokens(self.config.llm.max_tokens)
             // MCP 设备控制常需要「查询 + 控制」两轮，3 轮会被模型的重试撞满，
             // 撞满后 rig 直接报 MaxTurnsError，用户听到的是「大模型服务遇到问题」。
             .default_max_turns(6)
-            .additional_params(extra)
+            .additional_params(extra.clone())
             .tool_server_handle(self.tool_server.clone())
             .build();
 
@@ -234,10 +293,32 @@ impl AgentRuntime {
         let ttft_started = Instant::now();
         let mut first_token_logged = false;
 
-        while let Some(item) = stream.next().await {
+        // 块间超时：llm.timeout_s 的语义是「最长多少秒收不到任何流式块」，
+        // 而不是单请求总时长——长回答只要数据在持续到达就不该被掐断。
+        // 只有工具执行期间暂停计时：那段间隔由每个工具各自的 timeout_s 封顶，
+        // 在这里强加超时只会把慢搜索误杀成流式故障；工具一返回结果就恢复计时。
+        let chunk_idle = timeout_duration(self.config.llm.timeout_s);
+        let mut awaiting_tool_result = false;
+
+        loop {
+            let next = if awaiting_tool_result {
+                stream.next().await
+            } else {
+                match tokio::time::timeout(chunk_idle, stream.next()).await {
+                    Ok(item) => item,
+                    Err(_elapsed) => {
+                        anyhow::bail!(
+                            "LLM stream stalled: no chunk for {:.0}s",
+                            self.config.llm.timeout_s
+                        );
+                    }
+                }
+            };
+            let Some(item) = next else { break };
             match item {
                 Ok(MultiTurnStreamItem::StreamAssistantItem(content)) => match content {
                     StreamedAssistantContent::Text(t) => {
+                        awaiting_tool_result = false;
                         if !first_token_logged {
                             info!(
                                 ttft_ms = ttft_started.elapsed().as_millis() as u64,
@@ -257,6 +338,7 @@ impl AgentRuntime {
                     }
                     StreamedAssistantContent::ToolCall { .. }
                     | StreamedAssistantContent::ToolCallDelta { .. } => {
+                        awaiting_tool_result = true;
                         tool_seen_ever = true;
                         attempt_has_tool = true;
                     }
@@ -269,6 +351,12 @@ impl AgentRuntime {
                     }
                     attempt.clear();
                     attempt_has_tool = false;
+                }
+                Ok(MultiTurnStreamItem::StreamUserItem(_)) => {
+                    // rig 在每次工具执行完后都会发 ToolResult，计时在这里恢复：
+                    // 只有「工具真正在跑」这一段不计时，工具跑完到下一次 provider
+                    // 首包之间仍受块间超时约束，否则服务端静默挂住会无限等。
+                    awaiting_tool_result = false;
                 }
                 Ok(MultiTurnStreamItem::FinalResponse(resp)) => {
                     // 最终轮次文本的权威来源。工具轮的 CompletionCall 顺序不稳定，
@@ -295,9 +383,20 @@ impl AgentRuntime {
         if text.trim().is_empty() && emitted_first_len.is_none() {
             drop(stream);
             // 兜底：流式没拿到任何文本（provider 兼容性等），退回非流式重问一次。
-            // 宁可慢也不要不出声。
+            // 宁可慢也不要不出声。流式那条 client 不能设总超时（会掐断长流），
+            // 所以这里换用带总超时的 client，否则服务端不回包时又会无限挂起。
             warn!("streaming returned empty text, falling back to blocking prompt");
-            let fallback = agent.prompt(prompt).await?.trim().to_string();
+            let fallback_agent = self
+                .openai_client(self.http_blocking.clone())?
+                .agent(self.config.llm.model.as_str())
+                .preamble(&agent_preamble(&self.config.agent.timezone))
+                .temperature(self.config.llm.temperature)
+                .max_tokens(self.config.llm.max_tokens)
+                .default_max_turns(6)
+                .additional_params(extra)
+                .tool_server_handle(self.tool_server.clone())
+                .build();
+            let fallback = fallback_agent.prompt(prompt).await?.trim().to_string();
             return Ok((fallback, None));
         }
 
@@ -328,7 +427,7 @@ impl AgentRuntime {
 
         let mut builder = client
             .agent(self.config.llm.model.as_str())
-            .preamble(SPEAKER_AGENT_INSTRUCTIONS)
+            .preamble(&agent_preamble(&self.config.agent.timezone))
             .max_tokens(self.config.llm.max_tokens)
             .default_max_turns(6)
             .additional_params(anthropic_thinking_params(
@@ -368,9 +467,17 @@ impl AgentRuntime {
     }
 
     async fn push_history(&self, user: &str, assistant: &str) {
+        // 历史是以纯文本拼进 prompt 的（prompt_with_history），不是按消息序列
+        // 发给供应商，截断不会产生孤儿工具调用。不设上限时每轮重发的历史
+        // 随会话长度线性增长，设备端 20s 才闲置重置，长对话足以把 prompt 撑肥。
+        const HISTORY_MAX_PAIRS: usize = 12;
         let mut history = self.history.lock().await;
         history.push(("用户".to_string(), user.to_string()));
         history.push(("助手".to_string(), assistant.to_string()));
+        let excess = history.len().saturating_sub(HISTORY_MAX_PAIRS * 2);
+        if excess > 0 {
+            history.drain(..excess);
+        }
     }
 }
 
@@ -402,12 +509,26 @@ fn anthropic_thinking_params(mode: &LlmThinkingMode, budget_tokens: u64) -> Valu
 /// 从流式缓冲中切出第一句（含终止标点）。
 /// 触发条件：遇到句子终止符且首句长度 ≥ 4 字符，避免"嗯。"这类碎片被单独播出。
 /// 终止符：。！？；以及英文 . ! ? ; 和换行。
+/// 英文句点要额外判定：小数点（26.5）和域名（example.com）都不是句末，
+/// 否则会被切成两段分别合成，播报时数字会被拆开。
 fn first_sentence(buf: &str) -> Option<String> {
     const MIN_CHARS: usize = 4;
     let mut char_count = 0;
-    for (idx, ch) in buf.char_indices() {
+    let mut chars = buf.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
         char_count += 1;
-        let is_end = matches!(ch, '。' | '！' | '？' | '；' | '.' | '!' | '?' | ';' | '\n');
+        let is_end = match ch {
+            '。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n' => true,
+            '.' => {
+                let prev_is_digit = buf[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|prev| prev.is_ascii_digit());
+                let next_is_boundary = chars.peek().is_none_or(|(_, next)| next.is_whitespace());
+                !prev_is_digit && next_is_boundary
+            }
+            _ => false,
+        };
         if is_end && char_count >= MIN_CHARS {
             let end = idx + ch.len_utf8();
             return Some(buf[..end].to_string());
@@ -453,6 +574,22 @@ mod tests {
     #[test]
     fn first_sentence_none_without_terminator() {
         assert_eq!(first_sentence("这句话还没有说完"), None);
+    }
+
+    #[test]
+    fn first_sentence_ignores_decimal_points_and_domains() {
+        // 小数点不是句末：播报时必须保持「26.5 度」完整。
+        assert_eq!(first_sentence("今天最高气温 26.5 度"), None);
+        assert_eq!(
+            first_sentence("今天最高气温 26.5 度。后面还有"),
+            Some("今天最高气温 26.5 度。".to_string())
+        );
+        // 域名里的点也不是句末，只有后面是空白时才算句子结束。
+        assert_eq!(first_sentence("可以访问 example.com 查看"), None);
+        assert_eq!(
+            first_sentence("可以访问 example.com. 然后"),
+            Some("可以访问 example.com.".to_string())
+        );
     }
 
     #[test]

@@ -34,6 +34,7 @@ use crate::airplay::AirPlayService;
 use crate::asr::{AsrClient, RealtimeAsrSession};
 use crate::capture::{
     record_utterance, record_utterance_server_vad_streaming, record_utterance_streaming,
+    CaptureTimeout,
 };
 use crate::config::{AppConfig, DeviceConfig};
 use crate::device::Device;
@@ -99,7 +100,9 @@ async fn main() -> anyhow::Result<()> {
                 match event {
                     SpeechServiceEvent::Registered { vendor, codec } => {
                         info!(vendor, codec = codec.as_deref().unwrap_or("pcm16"), "speech frontend registered");
-                        protect_mipns_from_oom();
+                        // 遍历 /proc 是同步文件系统操作，放 spawn_blocking 里做，
+                        // 不在主循环任务上短暂阻塞事件分发。结果只影响 OOM 打分，发了就不管。
+                        tokio::task::spawn_blocking(protect_mipns_from_oom);
                     }
                     SpeechServiceEvent::Fatal(message) => anyhow::bail!(message),
                     SpeechServiceEvent::Turn(turn) if turn.activation().is_wakeup() => {
@@ -109,16 +112,19 @@ async fn main() -> anyhow::Result<()> {
                             "WAKE native mipns"
                         );
                         if let Some(active) = active_session.take() {
-                            if !active.task.is_finished() {
-                                active.task.abort();
-                            }
+                            // abort 只在下个 await 点生效，必须先等旧任务真正退出，再掐断播放：
+                            // 旧任务末尾会 restore_after_interruption（先 take 状态再 await 恢复），
+                            // 与 interrupt 并发时可能把刚暂停的播放恢复回来，或把中断状态丢掉。
+                            // 两个 interrupt 之间仍然并行，省掉的是「串行掐两路」的时间。
+                            active.task.abort();
                             let _ = active.task.await;
-                        }
-
-                        let music_interrupted = music.interrupt_for_wake().await;
-                        let airplay_interrupted = airplay.interrupt_for_wake().await;
-                        if !music_interrupted && !airplay_interrupted {
-                            device.abort_current_output().await;
+                            let (music_interrupted, airplay_interrupted) = tokio::join!(
+                                music.interrupt_for_wake(),
+                                airplay.interrupt_for_wake()
+                            );
+                            if !music_interrupted && !airplay_interrupted {
+                                device.abort_current_output().await;
+                            }
                         }
                         cleanup_turn_leds(&device, &config.device).await;
                         // 20s 内再次唤醒视为同一段对话，保留历史；超时才重置。
@@ -635,6 +641,5 @@ async fn cleanup_turn_leds(device: &Device, led: &DeviceConfig) {
 }
 
 fn is_capture_timeout(err: &anyhow::Error) -> bool {
-    err.to_string()
-        .contains("timed out waiting for user speech")
+    err.downcast_ref::<CaptureTimeout>().is_some()
 }

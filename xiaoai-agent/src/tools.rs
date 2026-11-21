@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::process::Command;
 use tokio::sync::Mutex;
+use tracing::info;
 
 use crate::agent::AgentControl;
 use crate::config::{timeout_duration, AppConfig};
@@ -145,8 +146,10 @@ impl WebSearch {
         }
     }
 
-    /// 通过千问 Responses API 的 web_search 工具检索（Chat Completions 的
-    /// enable_search 在该端点不生效，只有 Responses 协议会真正联网）。
+    /// 通过千问 Responses API 的 web_search 工具检索。Chat Completions 的
+    /// enable_search 其实也受支持，但是否联网由模型自行决定（强制搜索要额外的
+    /// search_options.forced_search，Responses 反而不支持该参数），且开启搜索后必须
+    /// 流式，因此固定走 Responses。实测单次搜索 15-22s，timeout_s 不宜低于 30。
     async fn search_with_qwen(&self, query: &str) -> Result<String, ToolCallError> {
         let settings = &self.config.agent.web_search;
         let llm = &self.config.llm;
@@ -155,11 +158,17 @@ impl WebSearch {
         }
 
         let url = format!("{}/responses", llm.base_url.trim().trim_end_matches('/'));
+        // qwen3.7-plus 是混合思考模型，这里只要求它检索并复述事实，不需要推理链；
+        // 默认带思考时单次搜索实测 21.8s。关掉思考并限制输出长度，摘要长度也刚好
+        // 落在下面 600 字符的截断预算内，避免为了长答案多等一轮生成。
         let request = json!({
             "model": settings.qwen_model.trim(),
             "input": query,
             "tools": [{"type": "web_search"}],
+            "enable_thinking": false,
+            "max_output_tokens": 256,
         });
+        let started = std::time::Instant::now();
         let response = self
             .client
             .post(url)
@@ -184,19 +193,440 @@ impl WebSearch {
         }
         let data: Value =
             serde_json::from_str(&body).context("invalid Qwen web search response JSON")?;
-        Ok(as_json_text(summarize_qwen_response(query, data)))
+        let summary = summarize_qwen_response(query, data);
+        // 搜索是否真的发生、查询词是什么、耗时多久，只能靠这行日志判断；
+        // 排查「答了旧年份」时需要区分「没搜」「查询词没带年份」「召回结果本身是旧的」。
+        // 计数要在宏外算：tracing 宏内的 Value 会解析成 tracing::Value trait。
+        let source_count = summary
+            .get("sources")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        // 必须把搜索返回的正文一起记下来：只有 sources 计数时无法判断召回的内容
+        // 属于哪一届（例如查询写的是 2026，结果里其实是 2025 届的宣讲数据）。
+        // 压掉换行，避免一条日志被拆成多行。
+        let answer_preview = truncate_chars(
+            &summary
+                .get("answer")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            200,
+        );
+        info!(
+            query,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            sources = source_count,
+            answer = %answer_preview,
+            "WEB_SEARCH_QWEN"
+        );
+        Ok(as_json_text(summary))
     }
+
+    /// 豆包搜索 Custom 版（原名「联网搜索」/「融合信息搜索」），API Key 走 Bearer，
+    /// 无需签名。与 qwen 后端的根本区别：这里只返回原始网页条目，不由子模型先总结，
+    /// 所以耗时是纯检索；代价是要由主模型自己读 Summary 并组织答案。
+    /// 每条结果带 PublishTime（发文时间）和 AuthInfoDes（权威度），
+    /// 「问 2026 答 2025」这类年份归属问题终于可以靠发布时间核对，而不是猜。
+    /// 接口有调用频率和每月免费额度限制，具体数值以火山控制台/文档为准。
+    async fn search_with_volc(
+        &self,
+        query: &str,
+        time_range: &str,
+    ) -> Result<String, ToolCallError> {
+        let settings = &self.config.agent.web_search;
+        if settings.api_key.trim().is_empty() {
+            return Err(anyhow::anyhow!("agent.web_search.api_key is empty").into());
+        }
+
+        // Count 允许 1-50、接口默认 10。这个后端没有服务端总结，条数太少时
+        // 很容易 5 条里没有一个带正文的官方来源，所以给一个下限。
+        let mut request = json!({
+            "Query": query,
+            "SearchType": "web",
+            "Count": settings.max_results.clamp(5, 10),
+            // 只要带原文链接的结果，否则无法向用户交代来源。
+            "Filter": {"NeedUrl": true},
+        });
+        if let Some(range) = web_time_range(time_range) {
+            request["TimeRange"] = json!(range);
+        }
+
+        let started = std::time::Instant::now();
+        let response = self
+            .client
+            .post(settings.volc_url.trim())
+            .bearer_auth(settings.api_key.trim())
+            .json(&request)
+            .timeout(timeout_duration(settings.timeout_s))
+            .send()
+            .await
+            .context("Volcengine web search request failed")?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("failed to read Volcengine web search response")?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "Volcengine web search failed with status {status}: {}",
+                truncate_chars(&body, 300)
+            )
+            .into());
+        }
+        let data: Value =
+            serde_json::from_str(&body).context("invalid Volcengine web search response JSON")?;
+
+        // HTTP 200 也可能带接口层错误（此时 Result 为 null），
+        // 不单独判就会把鉴权/额度问题当成「搜不到内容」。
+        if let Some(error) = data
+            .get("ResponseMetadata")
+            .and_then(|meta| meta.get("Error"))
+        {
+            return Err(anyhow::anyhow!(
+                "Volcengine web search error {}: {}",
+                error.get("Code").and_then(Value::as_str).unwrap_or("?"),
+                truncate_chars(
+                    error.get("Message").and_then(Value::as_str).unwrap_or(""),
+                    200
+                )
+            )
+            .into());
+        }
+
+        let summary = summarize_volc_response(query, data);
+        let results = summary
+            .get("results")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        // 首条结果的发布时间是判断「搜回来的是哪一届/哪一年」的关键证据。
+        let first_published = summary
+            .get("results")
+            .and_then(Value::as_array)
+            .and_then(|items| items.first().cloned())
+            .and_then(|item| {
+                item.get("published_date")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        info!(
+            query,
+            backend = "volc",
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            results,
+            first_published = %first_published,
+            "WEB_SEARCH_VOLC"
+        );
+        Ok(as_json_text(summary))
+    }
+
+    /// 阿里云 IQS 通用搜索（UnifiedSearch）。和豆包一样只返回原始网页条目，
+    /// 不做服务端总结，所以耗时是纯检索；接口侧服务端超时固定 5s。
+    /// 默认只要 `snippet`（不可空的动态摘要）：`contents.summary` 是收费选项，
+    /// `mainText` 单条最长 3000 字，几条就会把主模型的上下文撑满。
+    /// 条数也不写 `advancedParams.numResults`：文档的类型表写 map<string,string>、
+    /// 官方示例却传数字，两者对不上，而 Generic 默认返回 10 条已经够用。
+    async fn search_with_aliyun(
+        &self,
+        query: &str,
+        time_range: &str,
+    ) -> Result<String, ToolCallError> {
+        let settings = &self.config.agent.web_search;
+        if settings.api_key.trim().is_empty() {
+            return Err(anyhow::anyhow!(
+                "agent.web_search.api_key is empty (backend aliyun needs an IQS API Key, not an AccessKey)"
+            )
+            .into());
+        }
+
+        let mut request = json!({
+            "query": query,
+            "engineType": settings.aliyun_engine.trim(),
+        });
+        if let Some(range) = web_time_range(time_range) {
+            request["timeRange"] = json!(range);
+        }
+
+        let started = std::time::Instant::now();
+        let response = self
+            .client
+            .post(settings.aliyun_url.trim())
+            .bearer_auth(settings.api_key.trim())
+            .json(&request)
+            .timeout(timeout_duration(settings.timeout_s))
+            .send()
+            .await
+            .context("Aliyun IQS web search request failed")?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("failed to read Aliyun IQS web search response")?;
+        if !status.is_success() {
+            return Err(anyhow::anyhow!(
+                "Aliyun IQS web search failed with status {status}: {}",
+                truncate_chars(&body, 300)
+            )
+            .into());
+        }
+        let data: Value =
+            serde_json::from_str(&body).context("invalid Aliyun IQS web search response JSON")?;
+
+        let summary = summarize_web_response(query, &data, "pageItems", aliyun_item);
+        log_search_results("WEB_SEARCH_ALIYUN", query, &summary, started.elapsed());
+        Ok(as_json_text(summary))
+    }
+
+    /// DeepSeek 自研搜索引擎的 Search 接口。注意不是 Responses API 的 `web_search`
+    /// 工具——那条路径会在服务端把结果直接喂回模型继续生成，拿不到原始条目，
+    /// 也就没法让主模型自己核对年份。
+    /// 这几个后端里它信息最全：同时给 `summary`（600-800 字，官方标注适合模型阅读）、
+    /// 统一为 UTC RFC3339 的 `date`、`authority`（0-4，≥3 极权威）和 `rerank_score`
+    /// （≥1.5 为优质结果）。按成功请求计费，搜不到结果不计费。
+    async fn search_with_deepseek(
+        &self,
+        query: &str,
+        time_range: &str,
+    ) -> Result<String, ToolCallError> {
+        let settings = &self.config.agent.web_search;
+        if settings.api_key.trim().is_empty() {
+            return Err(anyhow::anyhow!(
+                "agent.web_search.api_key is empty (backend deepseek needs a DeepSeek API Key)"
+            )
+            .into());
+        }
+
+        // query 上限 128 个 Unicode 字符（含追加的日期子句），超了接口直接 400。
+        // 子句本身占位，所以先拼子句、再按剩余预算截主查询；先截 query 再拼会超限。
+        const QUERY_MAX_CHARS: usize = 128;
+        let clause = deepseek_time_clause(time_range, &self.config.agent.timezone);
+        let budget = match clause.as_ref() {
+            Some(clause) => QUERY_MAX_CHARS.saturating_sub(clause.chars().count() + 1),
+            None => QUERY_MAX_CHARS,
+        };
+        let mut full_query: String = query.chars().take(budget).collect();
+        if let Some(clause) = clause {
+            full_query.push(' ');
+            full_query.push_str(&clause);
+        }
+
+        let request = json!({
+            "query": full_query,
+            "count": settings.max_results.clamp(5, 50),
+            // content 是整页正文，会撑爆给主模型的上下文；summary 已经够用。
+            "need_content": false,
+        });
+
+        let started = std::time::Instant::now();
+        let response = self
+            .client
+            .post(settings.deepseek_url.trim())
+            .bearer_auth(settings.api_key.trim())
+            .json(&request)
+            .timeout(timeout_duration(settings.timeout_s))
+            .send()
+            .await
+            .context("DeepSeek web search request failed")?;
+
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .context("failed to read DeepSeek web search response")?;
+        if !status.is_success() {
+            // 错误体是 OpenAI 兼容格式，402（余额不足）和 429（超 QPS）的
+            // message 必须原样带出来，否则只会看到一句 status code。
+            let message = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|data| {
+                    data.get("error")
+                        .and_then(|error| error.get("message"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| truncate_chars(&body, 300));
+            return Err(anyhow::anyhow!(
+                "DeepSeek web search failed with status {status}: {message}"
+            )
+            .into());
+        }
+        let data: Value =
+            serde_json::from_str(&body).context("invalid DeepSeek web search response JSON")?;
+
+        let summary = summarize_web_response(query, &data, "results", deepseek_item);
+        log_search_results("WEB_SEARCH_DEEPSEEK", query, &summary, started.elapsed());
+        Ok(as_json_text(summary))
+    }
+}
+
+/// 把后端的条目统一成主模型读得到的形状。`key` 是结果数组在响应里的字段名，
+/// `map` 负责单条字段改名。`published_date` 这个键名必须保留：
+/// instructions 依赖它核对年份。条数与豆包后端保持一致。
+fn summarize_web_response(query: &str, data: &Value, key: &str, map: fn(&Value) -> Value) -> Value {
+    let results = data
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|list| list.iter().take(5).map(map).collect::<Vec<_>>())
+        .unwrap_or_default();
+    json!({
+        "query": query,
+        "results": results,
+    })
+}
+
+fn aliyun_item(item: &Value) -> Value {
+    json!({
+        "title": item.get("title").and_then(Value::as_str).unwrap_or(""),
+        "url": item.get("link").and_then(Value::as_str).unwrap_or(""),
+        "site": item.get("hostname").and_then(Value::as_str).unwrap_or(""),
+        "published_date": item
+            .get("publishedTime")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+        // 静态权威分只由站点决定；hostAuthorityScore 会和 query 相关性混在一起。
+        "authority": item
+            .get("websiteAuthorityScore")
+            .cloned()
+            .unwrap_or(Value::Null),
+        "content": truncate_chars(
+            item.get("summary")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| item.get("snippet").and_then(Value::as_str).unwrap_or("")),
+            400,
+        ),
+    })
+}
+
+fn deepseek_item(item: &Value) -> Value {
+    json!({
+        "title": item.get("title").and_then(Value::as_str).unwrap_or(""),
+        "url": item.get("url").and_then(Value::as_str).unwrap_or(""),
+        "site": item.get("site_name").and_then(Value::as_str).unwrap_or(""),
+        "published_date": item.get("date").and_then(Value::as_str).unwrap_or(""),
+        "authority": item.get("authority").cloned().unwrap_or(Value::Null),
+        "rerank_score": item.get("rerank_score").cloned().unwrap_or(Value::Null),
+        // summary 是给模型读的长摘要，缺失时退回前端展示用的 snippet。
+        "content": truncate_chars(
+            item.get("summary")
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or_else(|| item.get("snippet").and_then(Value::as_str).unwrap_or("")),
+            400,
+        ),
+    })
+}
+
+/// 搜索是否真的发生、召回的是哪一年的内容，全靠这一行日志判断。
+/// 事件名由调用方以 `&'static str` 传入，grep 时和 WEB_SEARCH_VOLC 同格式。
+/// 计数要在宏外算：tracing 宏内的 Value 会解析成 tracing::Value trait。
+fn log_search_results(
+    event: &'static str,
+    query: &str,
+    summary: &Value,
+    elapsed: std::time::Duration,
+) {
+    let results = summary
+        .get("results")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    // 首条结果的发布时间是判断「搜回来的是哪一届/哪一年」的关键证据。
+    let first_published = summary
+        .get("results")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first().cloned())
+        .and_then(|item| {
+            item.get("published_date")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    info!(
+        query,
+        elapsed_ms = elapsed.as_millis() as u64,
+        results,
+        first_published = %first_published,
+        "{event}"
+    );
+}
+
+/// 豆包搜索与阿里云 IQS 的 `timeRange` 用的是同一组字面量，所以两个后端共用。
+/// DeepSeek 没有这种枚举，只能靠 query 里的 `after:` 语法，见 `deepseek_time_clause`。
+fn web_time_range(value: &str) -> Option<&'static str> {
+    match value.trim() {
+        "day" => Some("OneDay"),
+        "week" => Some("OneWeek"),
+        "month" => Some("OneMonth"),
+        "year" => Some("OneYear"),
+        _ => None,
+    }
+}
+
+/// DeepSeek 的搜索接口只接受 query 内嵌的日期语法（`after:YYYY-MM-DD`），
+/// 没有独立的时间范围字段。返回要追加到 query 末尾的子句。
+/// 日期按配置时区换算，否则跨时区部署时 `after:` 会偏一天。
+fn deepseek_time_clause(value: &str, timezone: &str) -> Option<String> {
+    let days = match value.trim() {
+        "day" => 1,
+        "week" => 7,
+        "month" => 30,
+        "year" => 365,
+        _ => return None,
+    };
+    let tz: Tz = timezone.trim().parse().unwrap_or(chrono_tz::Asia::Shanghai);
+    let since = chrono::Utc::now().with_timezone(&tz) - chrono::Duration::days(days);
+    Some(format!("after:{}", since.format("%Y-%m-%d")))
+}
+
+fn summarize_volc_response(query: &str, data: Value) -> Value {
+    let results = data
+        .get("Result")
+        .and_then(|result| result.get("WebResults"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .take(5)
+                .map(|item| {
+                    json!({
+                        "title": item.get("Title").and_then(Value::as_str).unwrap_or(""),
+                        "url": item.get("Url").and_then(Value::as_str).unwrap_or(""),
+                        "site": item.get("SiteName").and_then(Value::as_str).unwrap_or(""),
+                        // 键名与 tavily 后端对齐，方便回答时统一按发布日期核对年份。
+                        "published_date": item
+                            .get("PublishTime")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        "authority": item
+                            .get("AuthInfoDes")
+                            .and_then(Value::as_str)
+                            .unwrap_or(""),
+                        // Summary 是 500-1000 字的正文片段，官方明确推荐用于大模型场景；
+                        // Snippet 只有约 200 字且会截掉关键信息，不适合喂给模型。
+                        "content": truncate_chars(
+                            item.get("Summary").and_then(Value::as_str).unwrap_or(""),
+                            400,
+                        ),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({
+        "query": query,
+        "results": results,
+    })
 }
 
 #[derive(Debug, Deserialize)]
 pub struct WebSearchArgs {
     query: String,
     #[serde(default)]
-    topic: String,
-    #[serde(default)]
     time_range: String,
-    #[serde(default)]
-    max_results: Option<usize>,
 }
 
 impl Tool for WebSearch {
@@ -208,12 +638,17 @@ impl Tool for WebSearch {
     async fn definition(&self, _: String) -> ToolDefinition {
         definition(
             Self::NAME,
-            "联网搜索网页信息。用于用户询问新闻、最近发生的事、实时资料，或明确要求上网搜索时。topic 可传 general 或 news；time_range 可传 day、week、month、year。",
+            concat!(
+                "联网搜索网页信息。用于用户询问新闻、最近发生的事、实时资料，或明确要求上网搜索时。",
+                "query 写成「城市+机构全称+主题」的短实体词，不要写成整句话；",
+                "问本地学校、医院、地方部门时必须带城市名前缀，否则同名外地机构会挤掉真正的目标。",
+                "query 里必须写完整四位年份（例如用户说「26年」，要写成 2026年），不要只写两位数简写。",
+                "time_range 可传 day、week、month、year，",
+                "问某一年/最近的消息时同时传 time_range（支持该参数的后端会按发布时间过滤）。",
+            ),
             json!({
                 "query": {"type": "string"},
-                "topic": {"type": "string", "enum": ["general", "news"]},
                 "time_range": {"type": "string", "enum": ["", "day", "week", "month", "year"]},
-                "max_results": {"type": ["integer", "null"], "minimum": 1, "maximum": 10}
             }),
         )
     }
@@ -229,30 +664,54 @@ impl Tool for WebSearch {
             return Err(anyhow::anyhow!("web search query is empty").into());
         }
 
-        if settings.backend.trim().eq_ignore_ascii_case("qwen") {
+        let backend = settings.backend.trim();
+        info!(query, backend = %backend, "WEB_SEARCH_CALL");
+
+        if backend.eq_ignore_ascii_case("volc") {
+            return self.search_with_volc(query, args.time_range.trim()).await;
+        }
+
+        if backend.eq_ignore_ascii_case("aliyun") || backend.eq_ignore_ascii_case("iqs") {
+            return self.search_with_aliyun(query, args.time_range.trim()).await;
+        }
+
+        if backend.eq_ignore_ascii_case("deepseek") {
+            return self
+                .search_with_deepseek(query, args.time_range.trim())
+                .await;
+        }
+
+        if backend.eq_ignore_ascii_case("qwen") {
             return self.search_with_qwen(query).await;
+        }
+
+        // 未识别的后端以前会静默落进下面的 Tavily 分支，配置里把 qwen 拼错
+        // 就成了「api_key is empty」这种莫名其妙的报错。
+        if !backend.eq_ignore_ascii_case("tavily") {
+            return Err(anyhow::anyhow!(
+                "unknown agent.web_search.backend {backend}, expected volc, aliyun, deepseek, qwen or tavily"
+            )
+            .into());
         }
 
         if settings.api_key.trim().is_empty() {
             return Err(anyhow::anyhow!("agent.web_search.api_key is empty").into());
         }
 
-        let max_results = args
-            .max_results
-            .unwrap_or(settings.max_results)
-            .clamp(1, 10);
-        let topic = match args.topic.trim() {
-            "news" => "news",
-            _ => "general",
-        };
+        // 模型侧的 topic/max_results 参数已从 schema 移除：五个后端里只有 tavily 认它们，
+        // 其余后端静默忽略，等于持续误导模型。统一改用配置侧 web_search.max_results；
+        // topic 固定 general，新闻时效场景由 time_range 表达。
         let mut request = Map::new();
         request.insert("query".to_string(), json!(query));
-        request.insert("topic".to_string(), json!(topic));
+        request.insert("topic".to_string(), json!("general"));
         request.insert(
             "search_depth".to_string(),
             json!(normalize_search_depth(&settings.search_depth)),
         );
-        request.insert("max_results".to_string(), json!(max_results));
+        request.insert(
+            "max_results".to_string(),
+            json!(settings.max_results.clamp(1, 10)),
+        );
         request.insert("include_answer".to_string(), json!(true));
         request.insert("include_raw_content".to_string(), json!(false));
         request.insert("include_images".to_string(), json!(false));
@@ -290,7 +749,7 @@ impl Tool for WebSearch {
         Ok(as_json_text(summarize_tavily_response(
             query,
             data,
-            max_results,
+            settings.max_results.clamp(1, 10),
         )))
     }
 }
@@ -324,11 +783,20 @@ fn summarize_qwen_response(query: &str, data: Value) -> Value {
                         .and_then(Value::as_array)
                     {
                         for source in list {
-                            if let Some(url) = source.as_str() {
-                                if !sources.iter().any(|existing| existing == url) {
-                                    sources.push(url.to_string());
-                                }
+                            // 平台返回的是 {"type":"url","url":"..."} 对象，且 url 值外面还包着
+                            // 反引号；旧的 as_str() 分支匹配不上，来源会被全部丢弃。
+                            let url = source
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .or_else(|| source.as_str())
+                                .unwrap_or("")
+                                .trim()
+                                .trim_matches('`')
+                                .trim();
+                            if url.is_empty() || sources.iter().any(|existing| existing == url) {
+                                continue;
                             }
+                            sources.push(url.to_string());
                         }
                     }
                 }
@@ -1108,5 +1576,70 @@ mod alarm_tests {
         assert_eq!(format_alarm_time(ts, &tz), "2026-11-21 07:30");
         let epoch = parse_alarm_time("1795254950", &tz, &now, true).unwrap();
         assert_eq!(epoch, 1795254950);
+    }
+}
+
+#[cfg(test)]
+mod web_search_tests {
+    use super::*;
+
+    // published_date 是主模型核对年份的唯一依据，字段改名错位就会又答旧年份。
+    #[test]
+    fn aliyun_items_keep_publish_time() {
+        let data = json!({
+            "pageItems": [{
+                "title": "标题",
+                "link": "https://example.com/a",
+                "snippet": "动态摘要",
+                "publishedTime": "2026-04-18T10:03:00+08:00",
+                "hostname": "示例站",
+                "summary": null,
+                "websiteAuthorityScore": 2,
+            }]
+        });
+        let summary = summarize_web_response("q", &data, "pageItems", aliyun_item);
+        let item = &summary["results"][0];
+        assert_eq!(item["published_date"], "2026-04-18T10:03:00+08:00");
+        // summary 为 null（收费选项未开）时必须退回 snippet，不能给空正文。
+        assert_eq!(item["content"], "动态摘要");
+    }
+
+    #[test]
+    fn deepseek_items_keep_date_and_summary() {
+        let data = json!({
+            "results": [{
+                "title": "标题",
+                "url": "https://example.com/b",
+                "snippet": "短摘要",
+                "summary": "长摘要",
+                "date": "2026-06-01T00:00:00+00:00",
+                "site_name": "示例站",
+                "authority": 3,
+            }]
+        });
+        let summary = summarize_web_response("q", &data, "results", deepseek_item);
+        let item = &summary["results"][0];
+        assert_eq!(item["published_date"], "2026-06-01T00:00:00+00:00");
+        assert_eq!(item["content"], "长摘要");
+        assert_eq!(item["authority"], 3);
+    }
+
+    #[test]
+    fn missing_result_array_yields_empty_list() {
+        let summary = summarize_web_response("q", &json!({}), "pageItems", aliyun_item);
+        assert_eq!(summary["results"], json!([]));
+    }
+
+    #[test]
+    fn time_range_maps_for_volc_and_aliyun_only() {
+        assert_eq!(web_time_range("week"), Some("OneWeek"));
+        assert_eq!(web_time_range(""), None);
+        // DeepSeek 用 query 内嵌日期，不能套用 timeRange 枚举；日期按配置时区算。
+        assert!(deepseek_time_clause("week", "Asia/Shanghai")
+            .unwrap()
+            .starts_with("after:"));
+        assert_eq!(deepseek_time_clause("", "Asia/Shanghai"), None);
+        // 配置的时区不合法时退回上海，而不是 panic 或丢掉日期过滤。
+        assert!(deepseek_time_clause("day", "not-a-timezone").is_some());
     }
 }

@@ -1,3 +1,5 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::time::sleep;
@@ -9,11 +11,17 @@ use crate::shell::run_shell;
 #[derive(Clone)]
 pub struct Device {
     config: DeviceConfig,
+    /// LED 命令世代号。每次 LED 变更自增，用于让延时关灯（blink）放弃过期操作：
+    /// 闪烁期间若有更新的一次点亮（例如新唤醒点亮监听灯），旧的关灯不能覆盖它。
+    led_epoch: Arc<AtomicU64>,
 }
 
 impl Device {
     pub fn new(config: DeviceConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            led_epoch: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     pub async fn speak(&self, text: &str) -> anyhow::Result<()> {
@@ -69,6 +77,7 @@ impl Device {
         if !self.config.led_enabled || id == 0 {
             return;
         }
+        self.led_epoch.fetch_add(1, Ordering::Relaxed);
         let script = format!("{command} {id} >/dev/null 2>&1");
         tokio::spawn(async move {
             if let Err(err) = run_shell(&script).await {
@@ -77,10 +86,25 @@ impl Device {
         });
     }
 
+    /// 就绪闪烁，顺序是「亮 → 持续 duration → 灭」。
+    /// 整段放后台，不阻塞主循环；灭灯前比对世代号，闪烁期间若有新的 LED 变更
+    /// （例如新唤醒点亮了监听灯），就放弃这次关灯，避免把后来的状态覆盖掉。
     pub async fn blink_ready(&self, id: u8, duration: Duration) {
+        if !self.config.led_enabled || id == 0 {
+            return;
+        }
         self.show_led(id).await;
-        sleep(duration).await;
-        self.shut_led(id).await;
+        // 取「本次点亮之后」的世代号：把自己这次 show 排除在外，
+        // 只让之后发生的 LED 变更使这次关灯失效。
+        let epoch = self.led_epoch.load(Ordering::Relaxed);
+        let device = self.clone();
+        tokio::spawn(async move {
+            sleep(duration).await;
+            if device.led_epoch.load(Ordering::Relaxed) != epoch {
+                return;
+            }
+            device.shut_led(id).await;
+        });
     }
 
     async fn run_template(&self, template: &str, values: &[(&str, &str)]) -> anyhow::Result<()> {

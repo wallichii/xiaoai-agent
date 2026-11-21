@@ -585,10 +585,14 @@ impl MusicService {
 
     async fn resolve_song_url(&self, song: &Song) -> anyhow::Result<String> {
         let url = self.song_url(&song.id).await?;
-        self.url_cache
-            .lock()
-            .await
-            .insert(song.id.clone(), url.clone());
+        let mut cache = self.url_cache.lock().await;
+        // 缓存只按歌曲 id 增条目，换队列不清理，长跑进程会无上限增长。
+        // 直链本身几小时就过期，撑满就整表清空——丢的只是命中率，不丢正确性，
+        // 设备内存总共才 118MB。
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(song.id.clone(), url.clone());
         Ok(url)
     }
 

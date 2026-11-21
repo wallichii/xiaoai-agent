@@ -33,7 +33,11 @@ impl AppConfig {
         }
         config.resolve_paths();
         config.expand_api_keys();
-        config.llm.base_url = openai_base_url(&config.llm.base_url);
+        // 预设命中时 base_url 是各家文档里的原样地址，不能再补 /v1。
+        let preset_url = config.llm.apply_provider()?;
+        if !preset_url && config.llm.protocol == LlmProtocol::OpenAiChat {
+            config.llm.base_url = openai_base_url(&config.llm.base_url);
+        }
         config.asr.open_ai.base_url = openai_base_url(&config.asr.open_ai.base_url);
         config.asr.openai_realtime.base_url =
             openai_realtime_base_url(&config.asr.openai_realtime.base_url);
@@ -341,10 +345,17 @@ impl Default for RealtimeServerVadConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct LlmConfig {
+    /// 厂商预设名，只负责填 `base_url` 的默认值。
+    /// 显式写过 `base_url` 时以显式值为准，所以预设和自建网关可以混用。
+    pub provider: String,
     pub protocol: LlmProtocol,
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// 流式块间空闲超时（秒）：最长允许多少秒收不到任何流式数据，含首包前的等待。
+    /// 不再是单请求总时长——思考模型的长回答、DashScope enable_search 的服务端
+    /// 搜索都可能整体超过它，只要数据持续到达就不该掐断。工具调用期间暂停计时。
+    /// Anthropic 等非流式协议没有块间概念，按单请求总时长生效。
     pub timeout_s: f64,
     pub max_tokens: u64,
     pub temperature: f64,
@@ -355,16 +366,148 @@ pub struct LlmConfig {
 impl Default for LlmConfig {
     fn default() -> Self {
         Self {
+            provider: String::new(),
             protocol: LlmProtocol::OpenAiChat,
             base_url: "https://api.openai.com/v1".to_string(),
             api_key: "EMPTY".to_string(),
             model: "gpt-5.4-mini".to_string(),
-            timeout_s: 5.0,
+            timeout_s: 30.0,
             max_tokens: 300,
             temperature: 0.5,
             thinking: LlmThinkingConfig::default(),
             enable_search: false,
         }
+    }
+}
+
+/// 国内主要厂商的接入点预设。这些厂商的 Chat Completions 都是 OpenAI 兼容协议，
+/// 真正的差异只在 base_url（和各家不一致的版本段），因此预设只填 base_url，
+/// 不引入新的适配器层；`protocol` 和模型 ID 一律由配置显式给出。
+struct LlmPreset {
+    openai_url: &'static str,
+    /// 该厂商的 Anthropic 兼容入口，没有则为 None。
+    anthropic_url: Option<&'static str>,
+}
+
+/// `provider` 名（小写）到预设的映射。别名沿用各家控制台/文档里出现的叫法。
+fn llm_preset(name: &str) -> Option<&'static LlmPreset> {
+    static PRESETS: &[(&str, LlmPreset)] = &[
+        (
+            // 阿里百炼 / DashScope 兼容模式。
+            "dashscope",
+            LlmPreset {
+                openai_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                anthropic_url: None,
+            },
+        ),
+        (
+            // DeepSeek 的 base_url 没有版本段，补 /v1 会 404，所以预设命中时不归一化。
+            "deepseek",
+            LlmPreset {
+                openai_url: "https://api.deepseek.com",
+                anthropic_url: Some("https://api.deepseek.com/anthropic"),
+            },
+        ),
+        (
+            "moonshot",
+            LlmPreset {
+                openai_url: "https://api.moonshot.cn/v1",
+                anthropic_url: None,
+            },
+        ),
+        (
+            // 智谱 GLM 用 /api/paas/v4，不是 /v1。
+            "zhipu",
+            LlmPreset {
+                openai_url: "https://open.bigmodel.cn/api/paas/v4",
+                anthropic_url: Some("https://open.bigmodel.cn/api/anthropic"),
+            },
+        ),
+        (
+            // 火山方舟 Ark。Coding Plan 的入口是 /api/coding/v3，
+            // 用错会额外计费，所以套餐用户必须显式写 base_url。
+            "ark",
+            LlmPreset {
+                openai_url: "https://ark.cn-beijing.volces.com/api/v3",
+                anthropic_url: None,
+            },
+        ),
+        (
+            // 腾讯混元走 TokenHub，不再是旧的 hunyuan 接口。
+            "hunyuan",
+            LlmPreset {
+                openai_url: "https://tokenhub.tencentmaas.com/v1",
+                anthropic_url: None,
+            },
+        ),
+        (
+            // 千帆 v2 与百度智能云文档核对过路径，但未在设备上实测。
+            "qianfan",
+            LlmPreset {
+                openai_url: "https://qianfan.baidubce.com/v2",
+                anthropic_url: None,
+            },
+        ),
+        (
+            // 国内开放平台的接入域名是 api.minimax.cn（文档站是 platform.minimaxi.com，
+            // 两者不同名）。海外站才用 api.minimax.io，需要时显式覆盖 base_url。
+            "minimax",
+            LlmPreset {
+                openai_url: "https://api.minimax.cn/v1",
+                anthropic_url: Some("https://api.minimax.cn/anthropic"),
+            },
+        ),
+    ];
+
+    // 不提供 "aliyun" 别名：agent.web_search.backend 里的 aliyun 指阿里云 IQS 搜索，
+    // 放进来会让同名的两个配置项含义相反。
+    let key = match name {
+        "qwen" | "tongyi" | "bailian" => "dashscope",
+        "kimi" => "moonshot",
+        "glm" | "bigmodel" => "zhipu",
+        "volc" | "volces" | "doubao" | "volcengine" => "ark",
+        "tencent" => "hunyuan",
+        "baidu" => "qianfan",
+        other => other,
+    };
+    PRESETS.iter().find(|(n, _)| *n == key).map(|(_, p)| p)
+}
+
+impl LlmConfig {
+    /// 应用 `provider` 预设。返回 true 表示 base_url 来自预设，
+    /// 调用方据此跳过 `/v1` 归一化 —— 各家的版本段不统一，猜不得。
+    /// `base_url` 显式写过时以显式值为准，所以预设可以和自建网关混用。
+    fn apply_provider(&mut self) -> anyhow::Result<bool> {
+        let name = self.provider.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Ok(false);
+        }
+        let Some(preset) = llm_preset(&name) else {
+            return Err(anyhow::anyhow!(
+                "unknown llm.provider {name}, expected one of: \
+                 dashscope, deepseek, moonshot, zhipu, ark, hunyuan, qianfan, minimax"
+            ));
+        };
+
+        // 留空和保持默认值都视为「没配」，交给预设填。
+        let default_url = LlmConfig::default().base_url;
+        let base_url = self.base_url.trim();
+        if !base_url.is_empty() && base_url != default_url {
+            self.base_url = base_url.to_string();
+            return Ok(false);
+        }
+
+        let url = if self.protocol == LlmProtocol::Anthropic {
+            preset.anthropic_url.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "llm.provider {name} has no Anthropic endpoint, set llm.base_url explicitly"
+                )
+            })?
+        } else {
+            preset.openai_url
+        };
+        self.base_url = url.to_string();
+        Ok(true)
     }
 }
 
@@ -457,6 +600,16 @@ pub struct WebSearchConfig {
     pub backend: String,
     pub qwen_model: String,
     pub tavily_url: String,
+    pub volc_url: String,
+    /// 阿里云 IQS 通用搜索（UnifiedSearch）。用的是 IQS 控制台创建的 API Key，
+    /// 不是阿里云 AccessKey。
+    pub aliyun_url: String,
+    /// IQS 引擎类型：Generic / GenericAdvanced / CNLiteBasic / CNAuto
+    /// / GlobalBasic / GlobalAdvanced。GenericAdvanced 与 summary 属于收费选项。
+    pub aliyun_engine: String,
+    /// DeepSeek 自研搜索是独立接口，不在 Chat Completions 的 baseUrl 下，
+    /// 也不受 llm.base_url 指向的网关影响，所以单独配置。
+    pub deepseek_url: String,
     pub api_key: String,
     pub timeout_s: f64,
     pub max_results: usize,
@@ -470,8 +623,15 @@ impl Default for WebSearchConfig {
             backend: "tavily".to_string(),
             qwen_model: "qwen3.7-plus".to_string(),
             tavily_url: "https://api.tavily.com/search".to_string(),
+            // 豆包搜索 Custom 版（原「联网搜索」），API Key 接入用 Bearer。
+            volc_url: "https://open.feedcoopapi.com/search_api/web_search".to_string(),
+            // 阿里云 IQS，服务端超时固定 5s。
+            aliyun_url: "https://cloud-iqs.aliyuncs.com/search/unified".to_string(),
+            aliyun_engine: "Generic".to_string(),
+            deepseek_url: "https://api.deepseek.com/v1/tools/search".to_string(),
             api_key: String::new(),
-            timeout_s: 20.0,
+            // 实测千问 Responses 的 web_search 单次要 15-22s，原来的 20s 余量太小。
+            timeout_s: 45.0,
             max_results: 3,
             search_depth: "basic".to_string(),
         }
@@ -708,9 +868,16 @@ impl Default for NavidromeConfig {
     }
 }
 
+/// 补全 OpenAI 兼容接口的版本段。原来无条件补 `/v1`，会把智谱的 `/api/paas/v4`、
+/// 方舟的 `/api/v3`、千帆的 `/v2` 拼成 `/v4/v1`、`/v3/v1`、`/v2/v1` 而 404。
+/// 现在只在最后一段不是 `v<数字>` 时才补。
 pub fn openai_base_url(raw: &str) -> String {
-    let base = raw.trim_end_matches('/');
-    if base.ends_with("/v1") {
+    let base = raw.trim().trim_end_matches('/');
+    let last = base.rsplit('/').next().unwrap_or_default();
+    let has_version = last.len() >= 2
+        && last.as_bytes()[0] == b'v'
+        && last[1..].bytes().all(|b| b.is_ascii_digit());
+    if has_version {
         base.to_string()
     } else {
         format!("{base}/v1")
@@ -752,7 +919,8 @@ fn resolve_optional_path(root: &Path, path: &mut Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        AppConfig, AsrConfig, AsrProvider, LlmConfig, LlmProtocol, LlmThinkingMode, McpConfig,
+        openai_base_url, AppConfig, AsrConfig, AsrProvider, LlmConfig, LlmProtocol,
+        LlmThinkingMode, McpConfig,
     };
 
     #[test]
@@ -820,5 +988,82 @@ mod tests {
         assert_eq!(config.servers.len(), 1);
         assert_eq!(config.servers[0].name, "home_assistant");
         assert_eq!(config.servers[0].tools, ["ha_search", "ha_get_state"]);
+    }
+
+    #[test]
+    fn keeps_existing_version_segments_when_normalizing_base_url() {
+        assert_eq!(
+            openai_base_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            openai_base_url("https://gw.example.com"),
+            "https://gw.example.com/v1"
+        );
+        assert_eq!(
+            openai_base_url("https://open.bigmodel.cn/api/paas/v4/"),
+            "https://open.bigmodel.cn/api/paas/v4"
+        );
+        assert_eq!(
+            openai_base_url("https://ark.cn-beijing.volces.com/api/v3"),
+            "https://ark.cn-beijing.volces.com/api/v3"
+        );
+        assert_eq!(
+            openai_base_url("https://qianfan.baidubce.com/v2"),
+            "https://qianfan.baidubce.com/v2"
+        );
+    }
+
+    #[test]
+    fn provider_preset_fills_base_url_and_skips_version_normalization() {
+        let mut config: LlmConfig =
+            serde_yaml::from_str("provider: deepseek\nmodel: deepseek-chat\n").unwrap();
+        assert!(config.apply_provider().unwrap());
+        // DeepSeek 没有版本段，预设命中后不能再被补成 /v1。
+        assert_eq!(config.base_url, "https://api.deepseek.com");
+
+        let mut config: LlmConfig = serde_yaml::from_str("provider: glm\n").unwrap();
+        assert!(config.apply_provider().unwrap());
+        assert_eq!(config.base_url, "https://open.bigmodel.cn/api/paas/v4");
+    }
+
+    #[test]
+    fn explicit_base_url_wins_over_preset() {
+        let mut config: LlmConfig =
+            serde_yaml::from_str("provider: dashscope\nbase_url: https://gw.internal/llm\n")
+                .unwrap();
+        assert!(!config.apply_provider().unwrap());
+        assert_eq!(config.base_url, "https://gw.internal/llm");
+        assert_eq!(
+            openai_base_url(&config.base_url),
+            "https://gw.internal/llm/v1"
+        );
+    }
+
+    #[test]
+    fn preset_follows_anthropic_protocol_when_available() {
+        let mut config: LlmConfig =
+            serde_yaml::from_str("provider: deepseek\nprotocol: anthropic\n").unwrap();
+        assert!(config.apply_provider().unwrap());
+        assert_eq!(config.base_url, "https://api.deepseek.com/anthropic");
+
+        // MiniMax 国内站的接入域名是 api.minimax.cn，文档站域名 minimaxi.com 不是接口域名。
+        let mut config: LlmConfig =
+            serde_yaml::from_str("provider: minimax\nprotocol: anthropic\n").unwrap();
+        assert!(config.apply_provider().unwrap());
+        assert_eq!(config.base_url, "https://api.minimax.cn/anthropic");
+
+        // 没有 Anthropic 入口的厂商标清楚报错，而不是拼出一个 404 的地址。
+        let mut config: LlmConfig =
+            serde_yaml::from_str("provider: kimi\nprotocol: anthropic\n").unwrap();
+        let error = config.apply_provider().unwrap_err().to_string();
+        assert!(error.contains("no Anthropic endpoint"), "{error}");
+    }
+
+    #[test]
+    fn rejects_unknown_provider_preset() {
+        let mut config: LlmConfig = serde_yaml::from_str("provider: xunfei\n").unwrap();
+        let error = config.apply_provider().unwrap_err().to_string();
+        assert!(error.contains("unknown llm.provider xunfei"), "{error}");
     }
 }

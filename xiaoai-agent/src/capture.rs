@@ -9,6 +9,18 @@ use crate::config::CaptureConfig;
 use crate::speech::{SpeechInput, SpeechTurn};
 use crate::vad::{SpeechCollector, SpeechEvent};
 
+/// 「等待期内没人说话」的类型化标记。主循环据此静默结束一轮（不播致歉语），
+/// 所以判定绝不能依赖错误文案——之前是字符串匹配 bail 文案，三处 bail 与
+/// main.rs 的判定散在两个文件里，改任何一处措辞都会静默退化成播错误提示。
+#[derive(Debug)]
+pub struct CaptureTimeout;
+
+impl std::fmt::Display for CaptureTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("timed out waiting for user speech")
+    }
+}
+
 pub async fn record_utterance<F, Fut>(
     config: CaptureConfig,
     idle_timeout: Duration,
@@ -34,7 +46,7 @@ where
             _ = &mut idle_timer, if !speech_started => {
                 collector.log_noise_floor("timeout");
                 let _ = turn.stop_capture().await;
-                anyhow::bail!("timed out waiting for user speech");
+                return Err(anyhow::anyhow!(CaptureTimeout));
             }
             input = turn.recv() => {
                 match input {
@@ -101,7 +113,7 @@ where
             _ = &mut idle_timer, if !speech_started => {
                 collector.log_noise_floor("timeout");
                 let _ = turn.stop_capture().await;
-                anyhow::bail!("timed out waiting for user speech");
+                return Err(anyhow::anyhow!(CaptureTimeout));
             }
             input = turn.recv() => {
                 match input {
@@ -177,7 +189,7 @@ where
         tokio::select! {
             _ = &mut idle_timer, if !speech_started => {
                 let _ = turn.stop_capture().await;
-                anyhow::bail!("timed out waiting for user speech");
+                return Err(anyhow::anyhow!(CaptureTimeout));
             }
             _ = &mut max_timer, if speech_started && !input_closed => {
                 warn!(max_utterance_s = config.max_utterance_s, "server VAD did not end utterance; committing at local safety limit");
