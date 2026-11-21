@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 
 const kSupportedDevices = [
   "OH2P", // Xiaomi 智能音箱 Pro
+  "LX06", // 小爱音箱 Pro
 ];
 
 // 获取 OTA 信息

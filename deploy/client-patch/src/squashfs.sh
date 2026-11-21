@@ -26,17 +26,34 @@ COMPRESSION=$(echo "$SQUASHFS_INFO" | grep -o "xz\|gzip\|lzo\|lz4\|zstd compress
 BLOCKSIZE=$(echo "$SQUASHFS_INFO" | grep -o "blocksize: [0-9]* bytes" | cut -d' ' -f2)
 
 echo "🔥 使用原始参数重新打包固件..."
+MODEL=$(cat $BASE_DIR/assets/.model)
+if [ "$MODEL" = "LX06" ]; then
+    # 复刻原厂镜像特征：尾块不打包进 fragments，保留 NFS export 表。
+    # 本机 mksquashfs 压缩率略低于原厂，128K 块会超出原厂体积，改用 512K 块
+    # （内核 4.9 squashfs 支持至 1MB 块），确保镜像不大于原厂、不会超出未知的分区容量。
+    SQUASHFS_FLAGS="-noappend -all-root -no-xattrs"
+    BLOCKSIZE=524288
+else
+    SQUASHFS_FLAGS="-noappend -all-root -always-use-fragments -no-xattrs -no-exports"
+fi
+
 mksquashfs squashfs-root $FIRMWARE/root-patched.squashfs \
     -comp $COMPRESSION -b $BLOCKSIZE \
-    -noappend -all-root -always-use-fragments -no-xattrs -no-exports \
+    $SQUASHFS_FLAGS \
     -p "dev/console c 600 0 0 5 1"
 
 
 # 校验固件大小上限
-MODEL=$(cat $BASE_DIR/assets/.model)
 IMAGE_MAX_SIZE=0
 if [ "$MODEL" = "OH2P" ]; then
     IMAGE_MAX_SIZE=$((0x02800000))
+elif [ "$MODEL" = "LX06" ]; then
+    # LX06 分区容量未验证，以原始固件体积作为大小上限
+    if command -v gstat >/dev/null 2>&1; then
+        IMAGE_MAX_SIZE=$(gstat -L -c %s "$FIRMWARE/root.squashfs")
+    else
+        IMAGE_MAX_SIZE=$(stat -f %z "$FIRMWARE/root.squashfs")
+    fi
 else
     echo "❌ 暂不支持当前设备型号: $MODEL。本项目目前只在 OH2P 上测试成功。"
     exit 1

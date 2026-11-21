@@ -18,4 +18,5 @@ python3 $BASE_DIR/src/extract.py -e "$BASE_DIR/assets/$FIRMWARE.bin" -d "$WORK_D
 
 ln -sf $WORK_DIR/$FIRMWARE/root.squashfs $WORK_DIR/root.squashfs 
 
-unsquashfs $WORK_DIR/root.squashfs
+# 非 root 无法创建 dev/console 设备节点，该节点由 squashfs.sh 打包时重建
+unsquashfs -no-exit-code $WORK_DIR/root.squashfs
