@@ -1127,7 +1127,12 @@ impl Tool for ManageAlarm {
         let now = chrono::Utc::now().with_timezone(&tz);
         match args.action.trim().to_lowercase().as_str() {
             "create" => {
-                let repeat = args.repeat.as_deref().unwrap_or("once").trim().to_lowercase();
+                let repeat = args
+                    .repeat
+                    .as_deref()
+                    .unwrap_or("once")
+                    .trim()
+                    .to_lowercase();
                 let circle = alarm_circle_value(&repeat).ok_or_else(|| {
                     ToolCallError(format!(
                         "repeat \"{repeat}\" 不支持，可用 once/everyday/workday/mon_fri/weekend/holiday"
@@ -1251,9 +1256,10 @@ impl Tool for ManageAlarm {
                 let kind = if action == "delete" {
                     let mut found = "alarm";
                     for candidate in ["alarm", "timer"] {
-                        let matched = alarm_query_list(candidate).await?.iter().any(|item| {
-                            item.get("id").and_then(Value::as_str) == Some(id)
-                        });
+                        let matched = alarm_query_list(candidate)
+                            .await?
+                            .iter()
+                            .any(|item| item.get("id").and_then(Value::as_str) == Some(id));
                         if matched {
                             found = candidate;
                             break;

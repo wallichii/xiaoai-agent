@@ -535,8 +535,7 @@ async fn send_downward(
         }
     }
     let err = last_err.expect("retry loop sets last_err");
-    Err(anyhow::Error::new(err)
-        .context(format!("send speech response to {}", peer.display())))
+    Err(anyhow::Error::new(err).context(format!("send speech response to {}", peer.display())))
 }
 
 fn make_dialog_id() -> String {

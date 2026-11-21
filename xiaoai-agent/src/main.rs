@@ -447,27 +447,26 @@ async fn run_session(
                 }
             }
         } else {
-            let pcm =
-                match record_utterance(capture_config.clone(), idle_timeout, &mut turn, {
-                    let led_user_speaking = led.led_user_speaking;
-                    move || {
-                        let device = device_for_speech.clone();
-                        async move {
-                            device.show_led(led_user_speaking).await;
-                        }
+            let pcm = match record_utterance(capture_config.clone(), idle_timeout, &mut turn, {
+                let led_user_speaking = led.led_user_speaking;
+                move || {
+                    let device = device_for_speech.clone();
+                    async move {
+                        device.show_led(led_user_speaking).await;
                     }
-                })
-                .await
-                {
-                    Ok(pcm) => pcm,
-                    Err(err) if is_capture_timeout(&err) => {
-                        info!(turn_id, "session idle timeout");
-                        speech.finish_dialog(turn_id).await?;
-                        state.agent.reset_session("session idle timeout").await;
-                        return Ok(());
-                    }
-                    Err(err) => return Err(err),
-                };
+                }
+            })
+            .await
+            {
+                Ok(pcm) => pcm,
+                Err(err) if is_capture_timeout(&err) => {
+                    info!(turn_id, "session idle timeout");
+                    speech.finish_dialog(turn_id).await?;
+                    state.agent.reset_session("session idle timeout").await;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
 
             state.device.show_led(led.led_thinking).await;
             let asr_started = Instant::now();

@@ -226,12 +226,17 @@ impl DashScopeAsr {
 
         let parsed: Value =
             serde_json::from_str(&text).with_context(|| format!("invalid ASR response: {text}"))?;
-        let transcription = ["/output/text", "/text", "/output/sentence/text", "/sentence/text"]
-            .iter()
-            .find_map(|path| parsed.pointer(path).and_then(Value::as_str))
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+        let transcription = [
+            "/output/text",
+            "/text",
+            "/output/sentence/text",
+            "/sentence/text",
+        ]
+        .iter()
+        .find_map(|path| parsed.pointer(path).and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
         Ok(transcription)
     }
 }

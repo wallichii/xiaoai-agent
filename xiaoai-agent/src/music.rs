@@ -960,14 +960,15 @@ impl MusicService {
             .unwrap_or(false);
         match data.get("expiresAt").and_then(|value| value.as_i64()) {
             Some(expires_at_ms) => {
-                let expires_at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(expires_at_ms)
-                    .map(|moment| {
-                        moment
-                            .with_timezone(&chrono::Local)
-                            .format("%Y-%m-%d %H:%M")
-                            .to_string()
-                    })
-                    .unwrap_or_else(|| expires_at_ms.to_string());
+                let expires_at =
+                    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(expires_at_ms)
+                        .map(|moment| {
+                            moment
+                                .with_timezone(&chrono::Local)
+                                .format("%Y-%m-%d %H:%M")
+                                .to_string()
+                        })
+                        .unwrap_or_else(|| expires_at_ms.to_string());
                 info!(expires_at = %expires_at, rotated, "QQ 会话保活成功");
             }
             None => info!(rotated, "QQ 会话保活成功"),
@@ -1218,7 +1219,9 @@ fn parse_qq_playlist(item: &Value) -> PlaylistSummary {
         id: first_text(item, &["tid", "disstid", "dissid"]),
         name: first_text(
             item,
-            &["dissname", "title", "dirname", "dirName", "dir_name", "name"],
+            &[
+                "dissname", "title", "dirname", "dirName", "dir_name", "name",
+            ],
         ),
         song_count: first_u64(
             item,

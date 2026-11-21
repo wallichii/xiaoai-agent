@@ -98,10 +98,7 @@ impl WeatherService {
                 let (lat, lon) = loc
                     .split_once(',')
                     .context("IP location loc field is not lat,lon")?;
-                (
-                    lat.trim().parse::<f64>()?,
-                    lon.trim().parse::<f64>()?,
-                )
+                (lat.trim().parse::<f64>()?, lon.trim().parse::<f64>()?)
             }
         };
         let label = [
@@ -184,8 +181,12 @@ impl WeatherService {
                 return Ok(token.clone());
             }
         }
-        let pem = std::fs::read(&settings.jwt_key_path)
-            .with_context(|| format!("failed to read qweather private key {}", settings.jwt_key_path))?;
+        let pem = std::fs::read(&settings.jwt_key_path).with_context(|| {
+            format!(
+                "failed to read qweather private key {}",
+                settings.jwt_key_path
+            )
+        })?;
         let key = jsonwebtoken::EncodingKey::from_ed_pem(&pem)
             .context("invalid qweather Ed25519 private key")?;
         let expires_at = now + settings.jwt_ttl_s.max(60);
