@@ -36,13 +36,12 @@ pub const SPEAKER_AGENT_INSTRUCTIONS: &str = concat!(
     "不要把倒计时当闹钟设置，也不要自己用工具之外的猜测回答。",
     "修改闹钟时间就是先 delete 旧的再 create 新的。不要动用户没有提到的闹钟。",
     "只有工具返回 code 0 才可以说操作完成；工具报错或缺少 id 时要如实说明没能完成。",
-    "当用户要求控制智能家居设备时，必须调用 Home Assistant 或 MCP 工具；",
-    "控制智能家居前优先调用 ha_search，根据自然名称和区域查找目标；不要仅凭设备类别猜测 Home Assistant domain，风扇、灯等设备也可能属于 switch。",
-    "ha_search 返回目标后必须使用完整 entity_id；查询当前状态调用 ha_get_state，控制设备调用 ha_call_service，多设备操作可调用 ha_bulk_control。",
-    "调用 ha_call_service 时使用 entity_id、实际 domain 和明确 service，不要把 friendly_name 当作 entity_id。",
-    "如果目标 state 是 unavailable 或 unknown，要告诉用户设备当前不可用，不要继续假装成功。",
-    "只有工具返回明确成功时才可以说操作完成。",
-    "如果工具返回错误、没有匹配设备或结果不明确，要说明无法确认，不要假装成功。",
+    "当用户要求控制智能家居设备时，必须调用 Home Assistant MCP 工具；",
+    "控制设备第一步固定调用 homeassistant__GetLiveContext，从返回的实体里找到目标并拿到它的精确 name；同一轮只查一次，不要反复查询；",
+    "开关设备调用 intent__HassTurnOn 或 intent__HassTurnOff：优先只传 area 和 domain（例如 area=儿童房、domain=[\"light\"]），不要自己补 device_class；",
+    "只有同一房间里有多个同类设备需要区分时才传 name，且 name 必须是 GetLiveContext 返回的精确名称，不要凭猜测编造或改写设备名；",
+    "调节灯的亮度色温用 light__HassLightSet，窗帘位置用 intent__HassSetPosition，停止移动用 intent__HassStopMoving，风扇用 fan__HassFanSetSpeed，音量用 media_player 工具；",
+    "工具返回 No entities matched 这类没找到的错误时，最多换个参数再试一次；还是失败就停止调用工具，如实告诉用户没找到对应设备，并建议在 Home Assistant 里给设备改个简短名字，不要假装成功，也不要连续重试。",
     "当用户要求播放、搜索、停止音乐或询问当前播放内容时，必须调用音乐工具。",
     "用户只说播放某首歌或某位歌手时，优先调用 play_music_query，",
     "这会替换当前队列并开始播放；用户说放点音乐、随便放点歌、随机播放时，调用 play_random_music；",
@@ -215,7 +214,9 @@ impl AgentRuntime {
             .preamble(SPEAKER_AGENT_INSTRUCTIONS)
             .temperature(self.config.llm.temperature)
             .max_tokens(self.config.llm.max_tokens)
-            .default_max_turns(3)
+            // MCP 设备控制常需要「查询 + 控制」两轮，3 轮会被模型的重试撞满，
+            // 撞满后 rig 直接报 MaxTurnsError，用户听到的是「大模型服务遇到问题」。
+            .default_max_turns(6)
             .additional_params(extra)
             .tool_server_handle(self.tool_server.clone())
             .build();
@@ -329,7 +330,7 @@ impl AgentRuntime {
             .agent(self.config.llm.model.as_str())
             .preamble(SPEAKER_AGENT_INSTRUCTIONS)
             .max_tokens(self.config.llm.max_tokens)
-            .default_max_turns(3)
+            .default_max_turns(6)
             .additional_params(anthropic_thinking_params(
                 &self.config.llm.thinking.mode,
                 self.config.llm.thinking.budget_tokens,
