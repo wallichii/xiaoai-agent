@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 use tracing::info;
 
 use crate::agent::AgentControl;
-use crate::config::{timeout_duration, AppConfig};
+use crate::config::{timeout_duration, AppConfig, WEB_SEARCH_BACKENDS};
 use crate::music::MusicService;
 use crate::weather::WeatherService;
 
@@ -664,6 +664,9 @@ impl Tool for WebSearch {
             return Err(anyhow::anyhow!("web search query is empty").into());
         }
 
+        // 错误约定：后端 429/5xx、鉴权和网络故障一律返回 Err，让 rig 记录成工具失败，
+        // 模型据此换措辞说明；「搜到 0 条」仍返回 Ok 的空结果，由模型判断是否算没搜到。
+        // 不要为了「有结果可读」把接口故障包成 Ok({"error"})，那会让重试和日志都失真。
         let backend = settings.backend.trim();
         info!(query, backend = %backend, "WEB_SEARCH_CALL");
 
@@ -689,7 +692,8 @@ impl Tool for WebSearch {
         // 就成了「api_key is empty」这种莫名其妙的报错。
         if !backend.eq_ignore_ascii_case("tavily") {
             return Err(anyhow::anyhow!(
-                "unknown agent.web_search.backend {backend}, expected volc, aliyun, deepseek, qwen or tavily"
+                "unknown agent.web_search.backend {backend}, expected one of: {}",
+                WEB_SEARCH_BACKENDS.join(", ")
             )
             .into());
         }

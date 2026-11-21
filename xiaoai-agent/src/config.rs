@@ -33,6 +33,7 @@ impl AppConfig {
         }
         config.resolve_paths();
         config.expand_api_keys();
+        config.agent.web_search.validate()?;
         // 预设命中时 base_url 是各家文档里的原样地址，不能再补 /v1。
         let preset_url = config.llm.apply_provider()?;
         if !preset_url && config.llm.protocol == LlmProtocol::OpenAiChat {
@@ -593,6 +594,11 @@ impl Default for WeatherConfig {
     }
 }
 
+/// `agent.web_search.backend` 的合法值。`iqs` 是 `aliyun` 的别名，其余与
+/// `WebSearch::call` 的分发分支一一对应，两处必须共用这份列表。
+pub(crate) const WEB_SEARCH_BACKENDS: [&str; 6] =
+    ["tavily", "qwen", "volc", "aliyun", "iqs", "deepseek"];
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct WebSearchConfig {
@@ -635,6 +641,57 @@ impl Default for WebSearchConfig {
             max_results: 3,
             search_depth: "basic".to_string(),
         }
+    }
+}
+
+impl WebSearchConfig {
+    /// `backend` 和 `aliyun_engine` 是枚举值。此前写错要等模型真的发起搜索，
+    /// 才在工具调用里报「unknown backend」，用户看到的现象却是「搜不到东西」。
+    /// 放到 load 阶段 fail fast，并直接列出合法值。
+    fn validate(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let backend = self.backend.trim();
+        if !WEB_SEARCH_BACKENDS
+            .iter()
+            .any(|candidate| backend.eq_ignore_ascii_case(candidate))
+        {
+            anyhow::bail!(
+                "unknown agent.web_search.backend {:?}, expected one of: {}",
+                self.backend,
+                WEB_SEARCH_BACKENDS.join(", ")
+            );
+        }
+        // qwen 复用 llm.api_key，其余四个后端只认 agent.web_search.api_key。
+        // 留到模型真的发起搜索才报「api_key is empty」，现象同样是「配置看着对、
+        // 就是搜不到」，所以一并拦在这里。
+        if !backend.eq_ignore_ascii_case("qwen") && self.api_key.trim().is_empty() {
+            anyhow::bail!(
+                "agent.web_search.api_key is empty but backend {:?} requires it (qwen uses llm.api_key instead)",
+                self.backend
+            );
+        }
+        // IQS 的引擎名由接口原样解释且区分大小写，只能按官方枚举精确匹配。
+        if backend.eq_ignore_ascii_case("aliyun") || backend.eq_ignore_ascii_case("iqs") {
+            const ENGINES: [&str; 6] = [
+                "Generic",
+                "GenericAdvanced",
+                "CNLiteBasic",
+                "CNAuto",
+                "GlobalBasic",
+                "GlobalAdvanced",
+            ];
+            let engine = self.aliyun_engine.trim();
+            if !ENGINES.contains(&engine) {
+                anyhow::bail!(
+                    "unknown agent.web_search.aliyun_engine {:?}, expected one of: {}",
+                    self.aliyun_engine,
+                    ENGINES.join(", ")
+                );
+            }
+        }
+        Ok(())
     }
 }
 
@@ -920,7 +977,7 @@ fn resolve_optional_path(root: &Path, path: &mut Option<PathBuf>) {
 mod tests {
     use super::{
         openai_base_url, AppConfig, AsrConfig, AsrProvider, LlmConfig, LlmProtocol,
-        LlmThinkingMode, McpConfig,
+        LlmThinkingMode, McpConfig, WebSearchConfig,
     };
 
     #[test]
@@ -1065,5 +1122,69 @@ mod tests {
         let mut config: LlmConfig = serde_yaml::from_str("provider: xunfei\n").unwrap();
         let error = config.apply_provider().unwrap_err().to_string();
         assert!(error.contains("unknown llm.provider xunfei"), "{error}");
+    }
+
+    #[test]
+    fn rejects_unknown_web_search_backend_at_load() {
+        let mut config = WebSearchConfig {
+            enabled: true,
+            api_key: "key".to_string(),
+            ..Default::default()
+        };
+        config.backend = "tavli".to_string();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("unknown agent.web_search.backend"),
+            "{error}"
+        );
+
+        // 校验与运行期分发保持一致：大小写不敏感，iqs 是 aliyun 的别名。
+        config.backend = "IQS".to_string();
+        assert!(config.validate().is_ok());
+
+        // 未启用时不校验，避免 disabled 的历史配置因为拼写错误起不来。
+        config.backend = "bogus".to_string();
+        config.enabled = false;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_unknown_aliyun_engine_only_for_aliyun() {
+        let mut config = WebSearchConfig {
+            enabled: true,
+            api_key: "key".to_string(),
+            ..Default::default()
+        };
+        config.backend = "aliyun".to_string();
+        config.aliyun_engine = "generic".to_string();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("aliyun_engine"), "{error}");
+
+        // 其他后端不读这个字段，不应阻止启动。
+        config.backend = "tavily".to_string();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_api_key_for_keyed_backends() {
+        let mut config = WebSearchConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("agent.web_search.api_key"), "{error}");
+
+        // qwen 复用 llm.api_key，不受这个字段约束。
+        config.backend = "qwen".to_string();
+        assert!(config.validate().is_ok());
+
+        config.backend = "volc".to_string();
+        config.api_key = "key".to_string();
+        assert!(config.validate().is_ok());
+
+        // 未启用时连 api_key 也不校验。
+        config.api_key = String::new();
+        config.enabled = false;
+        assert!(config.validate().is_ok());
     }
 }
