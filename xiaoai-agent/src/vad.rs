@@ -48,7 +48,6 @@ pub struct SpeechCollector {
     voice_run_blocks: u32,
     /// 唤醒保护期截止时刻。期间低电平音频（原生应答音）被丢弃且不进噪声地板，
     /// 高电平的人声正常触发语音判定。
-    block_ms: u64,
     wake_guard_until: Option<Instant>,
     wake_guard_discarded: u64,
     wake_guard_voice: u64,
@@ -82,7 +81,6 @@ impl SpeechCollector {
             utterance_ms: 0,
             noise_levels: Vec::new(),
             voice_run_blocks: 0,
-            block_ms,
             wake_guard_until: (config.wake_guard_ms > 0)
                 .then(|| Instant::now() + Duration::from_millis(config.wake_guard_ms)),
             wake_guard_discarded: 0,

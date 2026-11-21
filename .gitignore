@@ -30,3 +30,7 @@ xiaoai_asr_probe/libaivs_sdk.so
 
 experiments/
 backup/
+
+# Local content/intermediate artifacts.
+.trae-html-share-packages/
+lx06-xiaoai-diy/

@@ -23,7 +23,6 @@ struct Entry {
     deadline: i64,
     /// 设定时的总时长，提醒点由它推导，避免随剩余时间漂移。
     total: i64,
-    label: String,
     /// 已经播报过的提醒点，避免同一次提醒重复触发。
     announced: HashSet<i64>,
 }
@@ -55,7 +54,7 @@ impl CountdownManager {
         });
     }
 
-    pub async fn add(&self, id: &str, deadline: i64, label: &str) {
+    pub async fn add(&self, id: &str, deadline: i64) {
         if id.is_empty() {
             return;
         }
@@ -65,7 +64,6 @@ impl CountdownManager {
             id: id.to_string(),
             deadline,
             total: (deadline - unix_now()).max(0),
-            label: label.to_string(),
             announced: HashSet::new(),
         });
     }
@@ -82,9 +80,8 @@ impl CountdownManager {
                 for item in items {
                     let id = item.get("id").and_then(Value::as_str).unwrap_or("");
                     let deadline = item.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
-                    let label = item.get("event").and_then(Value::as_str).unwrap_or("");
                     if deadline > unix_now() {
-                        self.add(id, deadline, label).await;
+                        self.add(id, deadline).await;
                     }
                 }
                 debug!("countdown restored");

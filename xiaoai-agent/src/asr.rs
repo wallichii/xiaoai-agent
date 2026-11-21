@@ -400,7 +400,7 @@ impl QwenRealtimeAsr {
     }
 
     pub async fn transcribe_pcm(&self, pcm: &[u8], sample_rate: u32) -> anyhow::Result<String> {
-        let mut session = self.start_streaming_session(sample_rate).await?;
+        let session = self.start_streaming_session(sample_rate).await?;
         session.appender().append_pcm(pcm.to_vec()).await?;
         session.commit_and_transcribe().await
     }

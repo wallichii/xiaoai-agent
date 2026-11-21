@@ -1190,9 +1190,8 @@ impl Tool for ManageAlarm {
                 });
                 let value = alarm_ubus("create", &payload).await?;
                 let id = extract_alarm_id(&value);
-                let label = args.label.clone().unwrap_or_default();
                 if let Some(id) = id.as_deref() {
-                    self.countdown.add(id, timestamp, &label).await;
+                    self.countdown.add(id, timestamp).await;
                 }
                 Ok(as_json_text(json!({
                     "code": 0,

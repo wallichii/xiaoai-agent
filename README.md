@@ -150,6 +150,14 @@ cp xiaoai-agent/agent.example.yaml xiaoai-agent/agent.yaml
 - `llm.protocol`、`llm.base_url`、`llm.api_key`、`llm.model`：大模型服务配置。
   `protocol` 可选 `open_ai_chat` 或 `anthropic`；Anthropic-compatible 服务可通过
   `thinking.mode` 控制推理。
+- `llm.provider`：厂商预设，只用于填 `base_url` 的默认值；显式写了 `base_url` 时以显式值为准，
+  所以预设可以和自建网关、代理混用。未识别的名字会在启动时直接报错，不会静默退回默认地址。
+  目前支持 `dashscope`（别名 `qwen`/`tongyi`/`bailian`）、`deepseek`、`moonshot`（`kimi`）、
+  `zhipu`（`glm`/`bigmodel`）、`ark`（`volc`/`volces`/`doubao`/`volcengine`）、
+  `hunyuan`（`tencent`）、`qianfan`（`baidu`）、`minimax`。其中 `deepseek`、`zhipu`、`minimax`
+  另有 Anthropic 端点，`protocol: anthropic` 时自动切换；没有该端点的厂商必须显式写 `base_url`。
+  模型 ID 变化太快，预设不代填，一律显式配置 `model`。完整接入点对照见
+  `xiaoai-agent/agent.example.yaml`。
 - `mcp.servers`：通用 MCP server 列表；每个 server 可独立配置 URL、token、timeout 和工具 allowlist
 - `music.enabled` / `music.provider`：音乐功能开关与后端，`provider` 可选
   `navidrome`、`qq`、`netease`；不需要时保持 `music.enabled: false`
@@ -157,6 +165,20 @@ cp xiaoai-agent/agent.example.yaml xiaoai-agent/agent.yaml
 - `music.qq`：QQ 音乐服务的 `api_base_url`、扫码后的 `session`、音质 `quality`
   （`320`/`128`/`192`/`740`）和 `timeout_s`。支持搜索、用户歌单和随机播放
 - `music.interruption.mode`：唤醒时对正在播放的音乐做 `pause` 还是 `duck`
+- `agent.web_search.enabled` / `agent.web_search.backend`：联网搜索后端，可选 `tavily`、
+  `qwen`、`volc`、`aliyun`、`deepseek`。`qwen` 复用 `llm.base_url` 与 `llm.api_key`，
+  由子模型先总结，实测单次 15-22s，是最慢的一个；`volc`（豆包搜索 Custom 版）、
+  `aliyun`（阿里云 IQS，用的是 IQS 控制台 API Key，不是阿里云 AccessKey）和 `deepseek`
+  只返回原始网页条目，由主模型自己组织答案，通常 1s 内返回，且带发布日期便于核对年份；
+  `tavily` 走 `tavily_url`。除 `qwen` 外都从 `agent.web_search.api_key` 取密钥。
+  未识别的 `backend` 会在工具调用时报错，不会静默退回 `tavily`。
+- `agent.web_search.timeout_s`：请求超时。`qwen` 最慢，不宜低于 30；`aliyun` 的服务端超时
+  固定 5s，`volc`/`deepseek` 通常 1s 内返回。
+- `agent.web_search.max_results`：配置侧统一条数，但各后端解释不同——`volc` 会 clamp 到
+  5-10，`deepseek` clamp 到 5-50，`tavily` clamp 到 1-10；`aliyun` 完全不读这个值，
+  条数由 `agent.web_search.aliyun_engine` 决定（`Generic` 默认返回 10 条，
+  `CNLiteBasic` 支持 1-50 条）。所以填 3 在 `volc`/`deepseek` 上实际会拿到 5 条。
+  模型侧不再暴露该参数。
 - `runtime` / `capture`：唤醒和录音参数
 - `airplay`：AirPlay 音频输出配置，默认关闭
 
