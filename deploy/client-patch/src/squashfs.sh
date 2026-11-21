@@ -55,7 +55,7 @@ elif [ "$MODEL" = "LX06" ]; then
         IMAGE_MAX_SIZE=$(stat -f %z "$FIRMWARE/root.squashfs")
     fi
 else
-    echo "❌ 暂不支持当前设备型号: $MODEL。本项目目前只在 OH2P 上测试成功。"
+    echo "❌ 暂不支持当前设备型号: $MODEL。本项目目前支持 LX06 和 OH2P。"
     exit 1
 fi
 

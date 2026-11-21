@@ -99,6 +99,61 @@ future shell cannot find a bare `arm-linux-gnueabihf-gcc`, inspect the existing
 Rust target/build setup and the `cargo-zigbuild` glibc 2.25 path before rewriting
 the toolchain assumptions.
 
+## LX06 Target Notes
+
+The current target device is the 小爱音箱 Pro (**LX06**), firmware `1.94.13`.
+OH2P `1.62.2` remains supported and was the originally verified model. Both
+share the same userland ABI (ARMv7 hard-float, glibc 2.25), so one `zigbuild`
+binary serves both; the firmware repack differs, see
+[deploy/client-patch/README.md](deploy/client-patch/README.md).
+
+Reaching LX06 the first time requires opening the enclosure: the board exposes a
+Micro-USB debug socket and the case has no external debug port. Teardown and
+flashing steps live in [deploy/README.md](deploy/README.md). After the patched
+firmware is flashed, everything else is done over network SSH.
+
+Connection constraints on LX06, all of which cost real debugging time:
+
+- The firmware's dropbear only offers `ssh-rsa` host keys, which current OpenSSH
+  clients reject by default. Every `ssh` invocation must inline all three
+  options: `-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+  -o HostKeyAlgorithms=+ssh-rsa`. Do not collect the `-o` flags in a shell
+  variable: zsh does not word-split variables, so the whole string becomes one
+  argument and the command fails.
+- dropbear has no `sftp-server`, so `scp` fails. Transfer files with a pipe:
+  `cat local | ssh <options> root@host 'cat > /remote/path'`.
+- The rootfs is a read-only squashfs, so `/etc/dropbear/authorized_keys` cannot
+  be written and passwordless login cannot be persisted. Only `/data` (about
+  13MB free) and `/tmp` are writable.
+- Never assume `pidof mipns` finds the speech frontend; the process name is
+  `mipns-<model>`.
+
+Deployment layout: the repository keeps a gzip image
+`/data/open-xiaoai/xiaoai-agent.gz` because the 7MB+ ELF does not fit the free
+`/data` budget, and `start-agent.sh` expands it into `/tmp/xiaoai-agent/` at
+boot. The expansion is skipped while the image is not newer than the extracted
+binary (`[ "$AGENT_BIN" -nt "$AGENT_IMAGE" ]`), so when a freshly pushed binary
+appears not to run, delete `/tmp/xiaoai-agent/xiaoai-agent` before restarting.
+Logs: agent at `/tmp/xiaoai-agent/xiaoai-agent.log` (deliberately on tmpfs),
+launcher at `/data/open-xiaoai/xiaoai-agent-launcher.log`.
+
+LX06's stock `tts_play.sh` calls a `my_log` function that does not exist in this
+firmware, so `device.tts_command` points at `/data/open-xiaoai/tts.sh`, a
+wrapper around the native ubus playback interface that parses the reply with the
+firmware's own `jshn.sh`. That wrapper currently exists only on the device and is
+not in the repository; a rebuilt device needs it recreated.
+
+`MusicService::spawn_qq_keepalive` refreshes the QQ Music session hourly because
+the upstream session really expires after 3 days and the server only rotates it
+inside the final 6 hours; once expired it is deleted and only a manual QR re-scan
+recovers it. Refreshing opportunistically during a playback request cannot cover
+the case that matters (several days without any music). Do not replace the timer
+with request-time refresh.
+
+Credentials must never reach git: `agent.yaml`, `deploy/client-patch/.env` and
+the cached Xiaomi account state `deploy/client-patch/.mi.json` are ignored, and
+committed config must stay sanitized (`agent.example.yaml`).
+
 ## Runtime Safety
 
 - Avoid NAND writes on the speaker whenever possible; prefer `/tmp` for logs,
