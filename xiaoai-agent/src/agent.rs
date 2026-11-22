@@ -603,7 +603,10 @@ mod tests {
     #[test]
     fn first_sentence_does_not_split_number_from_unit_at_newline() {
         // 换行出现在数字和单位之间时不在换行处切，等到真正的句末再切。
-        assert_eq!(first_sentence("录取线是 525\n分左右。"), Some("录取线是 525\n分左右。".to_string()));
+        assert_eq!(
+            first_sentence("录取线是 525\n分左右。"),
+            Some("录取线是 525\n分左右。".to_string())
+        );
         assert_eq!(first_sentence("录取线是 525\n分左右"), None);
     }
 

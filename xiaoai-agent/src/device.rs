@@ -185,7 +185,7 @@ fn normalize_for_tts(text: &str) -> String {
 
 /// 连续标点只留一个，空白替换后容易产生「，，」。
 fn push_punct(out: &mut String, ch: char) {
-    if out.chars().next_back() == Some(ch) {
+    if out.ends_with(ch) {
         return;
     }
     if out.ends_with('，') && matches!(ch, '，' | '、') {
@@ -219,13 +219,19 @@ mod tests {
 
     #[test]
     fn turns_newlines_into_pauses_but_not_inside_units() {
-        assert_eq!(normalize_for_tts("录取线是 525\n分左右。"), "录取线是525分左右。");
+        assert_eq!(
+            normalize_for_tts("录取线是 525\n分左右。"),
+            "录取线是525分左右。"
+        );
         assert_eq!(normalize_for_tts("第一点。\n第二点。"), "第一点。第二点。");
     }
 
     #[test]
     fn keeps_spaces_between_latin_words() {
-        assert_eq!(normalize_for_tts("用 iPhone 15 Pro 拍照"), "用iPhone 15 Pro拍照");
+        assert_eq!(
+            normalize_for_tts("用 iPhone 15 Pro 拍照"),
+            "用iPhone 15 Pro拍照"
+        );
     }
 
     #[test]
