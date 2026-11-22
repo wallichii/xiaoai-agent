@@ -31,18 +31,20 @@ pub fn sources() -> Vec<Value> {
     ]
 }
 
-/// 校验请求的文件路径：必须是 /var/log、/tmp、/data/log 下的文件，
-/// 或 /data/open-xiaoai 下的启动器日志及其一周轮转档。
+/// 校验请求的文件路径：/var/log、/data/log 下的任意文件（固件 syslog 及其归档），
+/// 或 /tmp/xiaoai-agent、/data/open-xiaoai 下的日志文件与一周轮转档。
+/// 后两个目录混放着二进制等其他文件，所以只放行 `.log` 与 `.log.<时间戳>.gz`。
 pub fn check_path(path: &str) -> anyhow::Result<()> {
     let trimmed = path.trim();
-    let allowed = ["/var/log/", "/tmp/", "/data/log/"];
-    let ok = allowed.iter().any(|prefix| trimmed.starts_with(prefix))
-        || trimmed.starts_with("/data/open-xiaoai/")
-            && (trimmed.ends_with(".log") || is_log_archive(trimmed));
+    let log_named = trimmed.ends_with(".log") || is_log_archive(trimmed);
+    let ok = trimmed.starts_with("/var/log/")
+        || trimmed.starts_with("/data/log/")
+        || (trimmed.starts_with("/tmp/xiaoai-agent/") || trimmed.starts_with("/data/open-xiaoai/"))
+            && log_named;
     if trimmed.is_empty() || !trimmed.starts_with('/') || trimmed.contains("..") || !ok {
         bail!(
-            "只允许读取 /var/log、/tmp、/data/log 下的日志文件，\
-             或 /data/open-xiaoai 下的 .log / .log.<时间戳>.gz"
+            "只允许读取 /var/log、/data/log 下的文件，\
+             或 /tmp/xiaoai-agent、/data/open-xiaoai 下的 .log / .log.<时间戳>.gz"
         );
     }
     Ok(())
@@ -226,6 +228,11 @@ mod tests {
         assert!(check_path("/tmp/xiaoai-agent/tts.log.20261122.gz").is_ok());
         assert!(check_path("/data/open-xiaoai/agent.yaml").is_err());
         assert!(check_path("/data/open-xiaoai/env.sh").is_err());
+        // /tmp 不再整目录放行：运行时目录里的二进制和 tmpfs 上的其他文件都拒绝。
+        assert!(check_path("/tmp/xiaoai-agent/xiaoai-agent").is_err());
+        assert!(check_path("/tmp/xiaoai-agent/pns").is_err());
+        assert!(check_path("/tmp/other.log").is_err());
+        assert!(check_path("/tmp/mico_aivs_lab/usock/speech.usock").is_err());
         assert!(check_path("").is_err());
         assert!(check_path("messages").is_err());
         assert!(check_path("/etc/passwd").is_err());
