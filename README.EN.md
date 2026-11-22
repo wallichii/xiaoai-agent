@@ -13,6 +13,8 @@ At the moment, it has only been successfully tested on Xiaomi Smart Speaker Pro 
 
 https://github.com/user-attachments/assets/9e82b9a4-459a-468e-83ea-0707c245daf3
 
+https://github.com/user-attachments/assets/70464c9e-1f92-4b79-8163-bfa6983fd820
+
 ## Features
 
 - Fully takes over the voice conversation flow: to avoid competing with the native XiaoAI assistant for microphone input, answers, or Xiaomi cloud-side control, this project mutes the native XiaoAI microphone input. Real microphone audio is handled by `xiaoai-agent`, and replies are spoken through the speaker's system TTS command.

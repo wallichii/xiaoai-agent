@@ -13,6 +13,8 @@
 
 https://github.com/user-attachments/assets/9e82b9a4-459a-468e-83ea-0707c245daf3
 
+https://github.com/user-attachments/assets/70464c9e-1f92-4b79-8163-bfa6983fd820
+
 ## 特性
 
 - 完全接管语音对话流程：为了避免和原生小爱同学抢麦、抢答或触发小米云端控制，本项目会将原生小爱的麦克风输入静音，真实麦克风音频由 `xiaoai-agent` 接管，使用音箱系统 TTS 命令播报回复。
