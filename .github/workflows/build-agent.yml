@@ -116,10 +116,15 @@ jobs:
           tag="$GITHUB_REF_NAME"
           asset="dist/xiaoai-agent#xiaoai-agent-armv7-glibc-2.25"
           cat > release-notes.md <<'EOF'
-          XiaoAI Agent ARMv7 binary for OH2P.
+          XiaoAI Agent ARMv7 hard-float binary.
 
           Target: armv7-unknown-linux-gnueabihf.2.25
-          Firmware tested by this project: OH2P 1.62.2
+          Verified on: LX06 (小爱音箱 Pro) firmware 1.94.13
+          Also supported: OH2P (Xiaomi Smart Speaker Pro) firmware 1.62.2
+
+          Flash the patched firmware from this repository first; the runtime
+          speech takeover is installed by start-agent.sh, not by the firmware.
+          Deploy steps: README.md section 3.
           EOF
 
           if gh release view "$tag" >/dev/null 2>&1; then
