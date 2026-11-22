@@ -1,0 +1,7 @@
+# 构建上下文是仓库根目录（agent-console/docker-compose.yml 里 context: ..），
+# 这里排除与本镜像无关的大目录，避免每次构建都上传几十 MB 的交叉编译产物。
+.git
+.screenshots
+**/target
+agent-console/data
+.DS_Store

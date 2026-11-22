@@ -1,0 +1,32 @@
+# 预编译二进制版镜像：用于本机无法拉取 rust 构建镜像、或想跳过容器内编译的场景。
+# 先在本地交叉编译，再把二进制拷进临时上下文构建：
+#
+#   cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.25
+#   mkdir -p /tmp/xc-image
+#   cp target/x86_64-unknown-linux-gnu/release/xiaoai-console /tmp/xc-image/
+#   cp ../xiaoai-agent/agent.example.yaml /tmp/xc-image/template.yaml
+#   cp Dockerfile.runtime /tmp/xc-image/Dockerfile
+#   docker buildx build --platform linux/amd64 -f /tmp/xc-image/Dockerfile \
+#     -t cheesetree123/xiaoai-console:latest /tmp/xc-image --load
+#
+# 需要从源码构建时仍用同目录的 Dockerfile（上下文是仓库根目录）。
+FROM debian:bookworm-slim
+
+# ssh 客户端用于连音箱执行 ubus；dropbear 只做密码登录，所以需要 sshpass。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends openssh-client sshpass ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY xiaoai-console /usr/local/bin/xiaoai-console
+COPY template.yaml /app/template.yaml
+
+ENV XIAOAI_CONSOLE_ADDR=0.0.0.0:8848 \
+    XIAOAI_CONSOLE_CONFIG=/data/agent.yaml \
+    XIAOAI_CONSOLE_TEMPLATE=/app/template.yaml \
+    XIAOAI_CONSOLE_BACKUP_DIR=/data/backups \
+    REMOTE_CONFIG_PATH=/data/open-xiaoai/agent.yaml \
+    REMOTE_LAUNCHER=/data/open-xiaoai/start-agent.sh
+
+VOLUME ["/data"]
+EXPOSE 8848
+CMD ["xiaoai-console"]

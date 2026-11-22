@@ -1,0 +1,25 @@
+# 群晖 Container Manager 里作为「项目」导入即可。
+# 构建：docker compose build（或 docker buildx build 多架构后导入镜像）。
+services:
+  xiaoai-console:
+    build:
+      # 上下文取仓库根目录，Dockerfile 需要拷入 agent.example.yaml 作为初始模板。
+      context: ..
+      dockerfile: agent-console/Dockerfile
+    image: xiaoai-console:latest
+    container_name: xiaoai-console
+    restart: unless-stopped
+    ports:
+      - "8848:8848"
+    environment:
+      # 音箱地址与 SSH 口令。默认口令来自补丁固件构建时的 SSH_PASSWORD。
+      SPEAKER_HOST: "192.168.31.227"
+      SPEAKER_PORT: "22"
+      SPEAKER_USER: "root"
+      SPEAKER_PASSWORD: "open-xiaoai"
+      # Web 页面 Basic Auth。留空 CONSOLE_PASSWORD 会关闭鉴权（仅建议本机调试）。
+      CONSOLE_USER: "admin"
+      CONSOLE_PASSWORD: "change-me"
+    volumes:
+      # 群晖上换成 /volume1/docker/xiaoai-console 之类，agent.yaml 与备份都放这里。
+      - ./data:/data

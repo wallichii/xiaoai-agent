@@ -154,6 +154,47 @@ Credentials must never reach git: `agent.yaml`, `deploy/client-patch/.env` and
 the cached Xiaomi account state `deploy/client-patch/.mi.json` are ignored, and
 committed config must stay sanitized (`agent.example.yaml`).
 
+## Agent Console
+
+`agent-console/` builds a separate axum binary (`xiaoai-console`) that edits
+`agent.yaml`, pushes it to the speaker over SSH, and reads alarms, status, logs and
+Q&A history back. It is a remote operations UI for `/data/open-xiaoai/` only; it never
+touches the speech path, and it must not grow any microphone, `speech.usock` or
+`mipns` logic.
+
+Invariants that cost real debugging time:
+
+- `static/index.html`, `static/app.js` and `static/styles.css` are embedded with
+  `include_str!`. Editing them does nothing until the binary is rebuilt, and browsers
+  keep executing the old script unless the `?v=` query on both asset links in
+  `index.html` is bumped in the same change.
+- Provider-conditional fields are declarative: a view declares `provPath` and
+  `provDefault`, and each field declares `prov` (a string, or an array when one
+  backend is reachable under several names such as `aliyun`/`iqs`). `provMatch` filters
+  the rendered markup and `bindForm` re-renders the panel when that key changes.
+  Hidden fields keep their values in `state.values`, so switching providers must never
+  drop another provider's configuration. Add new backends through this mechanism
+  instead of special-casing a view.
+- `list: true` on a model field renders the fetch button and dropdown driven by
+  `fetchModelList(path, button)`, which reuses the sibling `base_url`/`api_key` of the
+  same group against `POST /api/models`. Only the `llm` group still passes
+  `llm.provider`/`llm.protocol`; ASR groups fall back to backend presets when the base
+  URL is empty.
+- An empty ASR `api_key` intentionally falls back to `llm.api_key`; keep it optional
+  rather than adding required-field validation.
+- The image is cross-compiled with the default toolchain:
+  `cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.25`. Do not copy the
+  `+1.96.0` pin from the speaker build here; that toolchain only has the armv7 target
+  installed and fails with E0463.
+- Published image is `cheesetree123/xiaoai-console`. Its tags (`latest` plus a
+  release-style number) are managed independently of `version` in
+  `agent-console/Cargo.toml`. `Dockerfile.runtime` header comment is the build recipe;
+  `Dockerfile` compiles from source with the repository root as context, which is why
+  `.dockerignore` must keep `target/` out.
+- The `/data` volume holds plaintext API keys, SSH passwords and conversation history,
+  and `docker-compose.yml` mounts it at `./data`. That path is gitignored; committed
+  console defaults must stay placeholders.
+
 ## Runtime Safety
 
 - Avoid NAND writes on the speaker whenever possible; prefer `/tmp` for logs,

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>小爱音箱控制台</title>
+  <link rel="stylesheet" href="/styles.css?v=12">
+  <script src="/app.js?v=12" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot"></span>
+      <div>
+        <h1>小爱音箱控制台</h1>
+        <p id="hostLabel" class="muted">读取中…</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <select id="speakerSelect" class="speaker-select" title="当前操作的音箱" hidden></select>
+      <span id="devicePill" class="pill">检测中</span>
+      <button id="refreshBtn" class="ghost" type="button">刷新</button>
+      <button id="deployBtn" class="primary" type="button">保存并部署</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner" hidden></div>
+
+  <main class="layout">
+    <nav id="nav" class="nav"></nav>
+    <section id="panel" class="panel" aria-live="polite"></section>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <div id="modal" class="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="modalTitle">部署结果</h2>
+        <button id="modalClose" class="ghost" type="button">关闭</button>
+      </div>
+      <ul id="modalSteps" class="steps"></ul>
+      <p id="modalNote" class="muted"></p>
+    </div>
+  </div>
+
+  <footer class="foot">
+    <span>配置主副本保存在 NAS 卷，保存后自动推送并重启音箱。</span>
+    <span id="footPath" class="muted"></span>
+  </footer>
+</body>
+</html>

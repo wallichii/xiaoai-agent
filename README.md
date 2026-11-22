@@ -21,6 +21,7 @@ https://github.com/user-attachments/assets/b12d71b7-6734-4166-a2fe-959f82273702
 - 低时延对话：ASR 支持边录边识的实时 WebSocket 后端，回复按首句切分，第一句识别完成即开始播报，不必等整段回答生成。
 - 支持工具和设备控制：使用现代 Agent 框架支撑，内置时间、天气、网络搜索、闹钟与倒计时工具；音乐支持 Navidrome、QQ 音乐和网易云，并可通过 Home Assistant MCP 控制智能家居。
 - 支持 AirPlay 音频输出：音箱可以作为 AirPlay 音频接收端，播放来自 iPhone、iPad、Mac 等设备的音频流。
+- 配套 Web 配置控制台：`agent-console/` 把 `agent.yaml` 的编辑、推送、重启搬进浏览器，还支持多音箱管理、闹钟与倒计时、问答历史、`xiaoai-agent.gz` 上传回滚，以 Docker 镜像跑在 NAS 上。
 - 针对 118MB 内存设备的稳定性处理：原生语音前端加入 OOM 保护、抬高内核低水位、启动前先释放空间，避免唤醒通路被内核献祭。
 - 保留音箱其它系统能力：麦克风输入会被 `xiaoai-agent` 接管，但蓝牙网关等非语音对话服务不受到影响，且 LED 指示灯动态可以自定义控制。
 
@@ -54,6 +55,10 @@ https://github.com/user-attachments/assets/b12d71b7-6734-4166-a2fe-959f82273702
 - client-patch 支持 LX06：机型白名单、squashfs 打包参数与体积上限（`a812e77`）。
 - 缓存小米账号凭据的 `.mi.json` 纳入 ignore，避免被 `git add -A` 带进仓库（`cd2a504`）。
 
+**配置控制台**
+
+- 新增 `agent-console/`：浏览器表单编辑 `agent.yaml` 并推送重启，支持多音箱、闹钟与倒计时、问答历史、Agent 镜像上传与回滚，交付为 NAS 上的 Docker 镜像，详见「Web 配置控制台」。
+
 机型差异与运行时约束集中在 [AGENTS.md](AGENTS.md)。
 
 ## 代码结构
@@ -61,6 +66,7 @@ https://github.com/user-attachments/assets/b12d71b7-6734-4166-a2fe-959f82273702
 ```text
 .
 ├── xiaoai-agent/              # Rust 编写的音箱端 Agent
+├── agent-console/             # Web 配置控制台（Rust + axum，NAS Docker 镜像）
 ├── deploy/client-patch/       # 用于制作带 SSH 和启动钩子的补丁固件（OH2P / LX06）
 ├── deploy/flash-tool/         # macOS 刷机辅助工具
 ├── deploy/OH2P_1.62.2_BUILD_NOTES.md # OH2P 构建踩坑记录
@@ -132,6 +138,8 @@ HA-MCP，不需要为音箱单独创建 Home Assistant long-lived token。
 ```bash
 cp xiaoai-agent/agent.example.yaml xiaoai-agent/agent.yaml
 ```
+
+> 下面这些键都可以交给 Web 配置控制台填，不必手改 YAML：控制台会按当前提供商只展示相关字段，保存后自动推送到音箱并重启（见「Web 配置控制台」）。本节保留完整的字段说明，也是控制台表单背后的语义参考。
 
 然后编辑 `xiaoai-agent/agent.yaml`：
 
@@ -356,6 +364,82 @@ rm -f /tmp/xiaoai-agent/xiaoai-agent
 - 运行状态：`/data/open-xiaoai/start-agent.sh status`；进程用 `pidof xiaoai-agent` 查。
 - 原生语音前端的进程名是 `mipns-*`（例如 `mipns-xiaomi`），`pidof mipns` 查不到属于正常现象。
 - 麦克风通路是否已交给 Agent：`grep speech.usock /proc/mounts`，能看到这条 bind 挂载说明保护已生效；再用 `ps | grep -v grep | grep mipns` 确认原生前端进程仍然存活。
+
+## Web 配置控制台
+
+`agent-console/` 是一个独立的 Rust（axum）程序，把音箱的日常运维搬进浏览器。它不碰语音链路，只是通过补丁固件提供的 SSH 远程读写 `/data/open-xiaoai/` 下的配置和 `xiaoai-agent.gz`、调用 `start-agent.sh` 与设备 `ubus` 接口，并把配置和历史存到 NAS 卷上。
+
+页面按功能分组：
+
+- **大模型 / 语音识别 / 联网搜索 / 天气与时区 / MCP 服务 / 音乐 / AirPlay / 高级**：表单编辑 `agent.yaml` 对应字段，保存前先校验，再写入 NAS 并推送到当前音箱。每组只展示当前提供商相关的字段——切换 `asr.provider`、`agent.web_search.backend`、`music.provider` 会立刻换一批参数，隐藏字段的值仍保留在配置里，不会因切换提供商而丢失。
+- **模型列表拉取**：大模型和语音识别的模型字段可以点「拉取」直接列出该服务当前可用的模型并回填；ASR 各组的 `api_key` 留空时复用大模型配置里的密钥。
+- **设备连接**：管理多台音箱的地址与 SSH 口令，随时切换当前操作对象。每台音箱的配置、历史、固件和备份各自存放在 `/data/speakers/<id>/`。
+- **闹钟**：列出并通过设备 ubus 接口增删闹钟、启停倒计时，不必登录音箱。
+- **问答历史**：Agent 只把问答写在音箱的 `/tmp` 日志里（重启即清空），控制台每 60 秒解析一次并持久化到 NAS，页面支持关键词、时间区间筛选和分页。
+- **固件部署**：上传交叉编译并 gzip 过的 `xiaoai-agent.gz`（只接受 gzip，最大 32 MB），暂存到 NAS 并保留上一版，推送后重启 Agent，失败自动回滚。
+- **部署**：把 NAS 上的 `agent.yaml` 推送到当前音箱并重启，推送前先把设备上正在运行的配置备份到 NAS，失败自动回滚，同时回读运行状态和日志尾部。
+
+### 在 NAS 上运行
+
+镜像已发布到 Docker Hub：
+
+```bash
+docker run -d --name xiaoai-console --restart unless-stopped \
+  -p 8848:8848 \
+  -v /volume1/docker/xiaoai-console:/data \
+  -e CONSOLE_USER=admin \
+  -e CONSOLE_PASSWORD='你的密码' \
+  -e SPEAKER_HOST=192.168.31.227 \
+  -e SPEAKER_PASSWORD='open-xiaoai' \
+  cheesetree123/xiaoai-console:latest
+```
+
+浏览器打开 `http://<nas-ip>:8848`。群晖可以在 Container Manager 里把 [agent-console/docker-compose.yml](agent-console/docker-compose.yml) 作为项目导入，默认参数已经写在里面（把 `./data` 换成 NAS 上的实际目录）。
+
+常用环境变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `XIAOAI_CONSOLE_ADDR` | `0.0.0.0:8848` | 监听地址 |
+| `CONSOLE_USER` / `CONSOLE_PASSWORD` | `admin` / 空 | 页面 Basic Auth；`CONSOLE_PASSWORD` 留空等于关闭鉴权，只适合本机调试 |
+| `SPEAKER_HOST` / `SPEAKER_PORT` / `SPEAKER_USER` / `SPEAKER_PASSWORD` | 空 / `22` / `root` / 空 | 音箱地址与 SSH 口令，默认口令就是构建 `client-patch` 时的 `SSH_PASSWORD` |
+| `SPEAKER_SSH_EXTRA` | 空 | 追加到 `ssh` 命令行上的额外参数 |
+| `REMOTE_CONFIG_PATH` / `REMOTE_LAUNCHER` | `/data/open-xiaoai/agent.yaml` / `/data/open-xiaoai/start-agent.sh` | 音箱上的配置与启动脚本路径 |
+| `REMOTE_AGENT_IMAGE` / `REMOTE_AGENT_LOG` | `/data/open-xiaoai/xiaoai-agent.gz` / `/tmp/xiaoai-agent/xiaoai-agent.log` | 音箱上的镜像与日志路径 |
+| `XIAOAI_CONSOLE_CONFIG` | `/data/agent.yaml` | NAS 上保存的配置 |
+| `XIAOAI_CONSOLE_HISTORY` | `/data/history.jsonl` | 问答历史 |
+| `XIAOAI_CONSOLE_BACKUP_DIR` | `/data/backups` | 每次推送前的配置备份 |
+| `XIAOAI_CONSOLE_SPEAKERS_FILE` / `XIAOAI_CONSOLE_SPEAKERS_DIR` | `/data/speakers.json` / `/data/speakers` | 多音箱清单与各自的数据目录 |
+| `XIAOAI_CONSOLE_TEMPLATE` | `/app/template.yaml` | 首次启动使用的模板，来自 `xiaoai-agent/agent.example.yaml` |
+
+> `/data` 是唯一的持久卷，里面会有明文 API Key 和 SSH 口令。只把它映射到 NAS 上的私有目录，不要提交到仓库，也不要放进公开共享文件夹；控制台页面上的鉴权只用于挡住误访问，不能替代卷本身的访问控制。
+
+### 本地运行
+
+```bash
+(cd agent-console && cargo run --release)
+```
+
+浏览器打开 `http://127.0.0.1:8848`。未设置 `CONSOLE_PASSWORD` 时页面没有鉴权，仅适合本机调试。
+
+### 构建镜像
+
+x86_64 产物用默认工具链交叉编译即可，注意不要沿用音箱端那条 `+1.96.0`——那个工具链只装了 armv7 目标：
+
+```bash
+cd agent-console
+cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.25
+mkdir -p /tmp/xc-image
+cp target/x86_64-unknown-linux-gnu/release/xiaoai-console /tmp/xc-image/
+cp ../xiaoai-agent/agent.example.yaml /tmp/xc-image/template.yaml
+cp Dockerfile.runtime /tmp/xc-image/Dockerfile
+docker buildx build --platform linux/amd64 -f /tmp/xc-image/Dockerfile \
+  -t cheesetree123/xiaoai-console:latest /tmp/xc-image --load
+```
+
+`Dockerfile.runtime` 打包预编译二进制，`Dockerfile` 则在容器内从源码构建（构建上下文是仓库根目录，`.dockerignore` 已排除 `target/` 等大目录）。
+
+> 页面的 `index.html`、`app.js`、`styles.css` 通过 `include_str!` 内嵌进二进制，改完静态资源必须重新构建，并同步 `index.html` 里的 `?v=` 版本号，否则浏览器仍会执行旧脚本。
 
 ## 运行原理
 

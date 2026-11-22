@@ -16,6 +16,9 @@ deploy/client-patch/assets/*
 !deploy/client-patch/assets/
 !deploy/client-patch/assets/.gitkeep
 
+# Console persistent volume: plaintext API keys, SSH passwords, speaker history.
+agent-console/data/
+
 # JS dependencies.
 node_modules/
 deploy/client-patch/node_modules/

@@ -20,6 +20,7 @@ https://github.com/user-attachments/assets/b12d71b7-6734-4166-a2fe-959f82273702
 - Reuses native device audio capabilities: it uses the firmware's built-in resident wake word and VPM audio callback mechanism for a polished audio experience; continuous conversation, VAD, interruption, echo cancellation, and recording during playback are supported.
 - Supports tools and device control: it uses a modern Agent framework and includes built-in time, weather, web search, and Navidrome music playback tools, and can control smart home devices through Home Assistant MCP.
 - Supports AirPlay audio output: the speaker can act as an AirPlay audio receiver and play audio streams from iPhone, iPad, Mac, and other devices.
+- Ships with a web configuration console: `agent-console/` moves editing, pushing, and restarting `agent.yaml` into the browser, and adds multi-speaker management, alarms and countdowns, Q&A history, and `xiaoai-agent.gz` deployment with automatic rollback. It runs as a Docker image on a NAS.
 - Preserves other system capabilities of the speaker: microphone input is taken over by `xiaoai-agent`, but non-voice-conversation services such as the Bluetooth gateway are not affected, and LED indicator animations can be customized.
 
 ## Repository Structure
@@ -27,6 +28,7 @@ https://github.com/user-attachments/assets/b12d71b7-6734-4166-a2fe-959f82273702
 ```text
 .
 ├── xiaoai-agent/              # Speaker-side Agent written in Rust
+├── agent-console/             # Web configuration console (Rust + axum, Docker image for NAS)
 ├── deploy/client-patch/       # Patch firmware files for SSH and startup hooks
 ├── deploy/flash-tool/         # macOS flashing helper tool
 ├── deploy/OH2P_1.62.2_BUILD_NOTES.md # OH2P build notes and pitfalls
@@ -87,6 +89,8 @@ To use the project normally, prepare API keys for the ASR service and the LLM se
 ```bash
 cp xiaoai-agent/agent.example.yaml xiaoai-agent/agent.yaml
 ```
+
+> Every key below can also be filled in through the web configuration console instead of editing YAML by hand; the console only shows the fields belonging to the selected provider and pushes the result to the speaker on save (see "Web Configuration Console"). This section stays as the reference for what those fields mean.
 
 Then edit `xiaoai-agent/agent.yaml`:
 
@@ -160,6 +164,79 @@ exec /data/open-xiaoai/start-agent.sh start
 EOF
 chmod +x /data/init.sh
 ```
+
+## Web Configuration Console
+
+`agent-console/` is a standalone Rust (axum) program that moves routine speaker operations into the browser. It does not touch the speech path at all: it only reads and writes the configuration and `xiaoai-agent.gz` under `/data/open-xiaoai/`, calls `start-agent.sh` and the device `ubus` interface over the SSH access provided by the patched firmware, and keeps configuration and history on a NAS volume.
+
+The pages are grouped by function:
+
+- **LLM / ASR / Web search / Weather / MCP / Music / AirPlay / Advanced**: form editing of the matching `agent.yaml` keys, validated before saving, then written to the NAS and pushed to the active speaker. Each group only shows the fields of the current provider — switching `asr.provider`, `agent.web_search.backend`, or `music.provider` swaps the visible parameters immediately, while hidden values stay in the configuration and are never lost.
+- **Model list fetching**: the LLM and ASR model fields have a fetch button that lists the models currently available from that service and fills the field in. Leaving an ASR `api_key` empty reuses the key from the LLM configuration.
+- **Speakers**: manage several devices with their own address and SSH password and switch the active one at any time. Each device keeps its own configuration, history, firmware, and backups under `/data/speakers/<id>/`.
+- **Alarms**: list alarms and countdowns through the device ubus interface and create, delete, or stop them without logging into the speaker.
+- **Q&A history**: the Agent only writes conversations to the speaker's `/tmp` log (cleared on reboot), so the console parses that log every 60 seconds and persists the history on the NAS, with keyword and time-range filters plus pagination.
+- **Firmware deployment**: upload the cross-compiled, gzipped `xiaoai-agent.gz` (gzip only, up to 32 MB), keep the previous build on the NAS, restart the Agent after pushing, and roll back automatically on failure.
+- **Deploy**: push the NAS `agent.yaml` to the active speaker and restart the Agent. The configuration currently running on the device is backed up to the NAS first, failures roll back automatically, and status plus the log tail are read back.
+
+### Run it on a NAS
+
+The image is published on Docker Hub:
+
+```bash
+docker run -d --name xiaoai-console --restart unless-stopped \
+  -p 8848:8848 \
+  -v /volume1/docker/xiaoai-console:/data \
+  -e CONSOLE_USER=admin \
+  -e CONSOLE_PASSWORD='your-password' \
+  -e SPEAKER_HOST=192.168.31.227 \
+  -e SPEAKER_PASSWORD='open-xiaoai' \
+  cheesetree123/xiaoai-console:latest
+```
+
+Then open `http://<nas-ip>:8848`. On Synology, import [agent-console/docker-compose.yml](agent-console/docker-compose.yml) as a Container Manager project; the defaults are already in the file (replace `./data` with the actual NAS directory).
+
+Main environment variables:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `XIAOAI_CONSOLE_ADDR` | `0.0.0.0:8848` | Listen address |
+| `CONSOLE_USER` / `CONSOLE_PASSWORD` | `admin` / empty | Basic Auth for the pages; an empty `CONSOLE_PASSWORD` disables authentication, which is only suitable for local debugging |
+| `SPEAKER_HOST` / `SPEAKER_PORT` / `SPEAKER_USER` / `SPEAKER_PASSWORD` | empty / `22` / `root` / empty | Speaker address and SSH password; the default password is the `SSH_PASSWORD` used when building `client-patch` |
+| `REMOTE_CONFIG_PATH` / `REMOTE_LAUNCHER` | `/data/open-xiaoai/agent.yaml` / `/data/open-xiaoai/start-agent.sh` | Paths on the speaker |
+| `REMOTE_AGENT_IMAGE` / `REMOTE_AGENT_LOG` | `/data/open-xiaoai/xiaoai-agent.gz` / `/tmp/xiaoai-agent/xiaoai-agent.log` | Binary image and log paths on the speaker |
+| `XIAOAI_CONSOLE_CONFIG` / `XIAOAI_CONSOLE_HISTORY` / `XIAOAI_CONSOLE_BACKUP_DIR` | `/data/agent.yaml` / `/data/history.jsonl` / `/data/backups` | Configuration, history, and pre-push backups on the NAS |
+| `XIAOAI_CONSOLE_SPEAKERS_FILE` / `XIAOAI_CONSOLE_SPEAKERS_DIR` | `/data/speakers.json` / `/data/speakers` | Speaker inventory and per-device data directories |
+| `XIAOAI_CONSOLE_TEMPLATE` | `/app/template.yaml` | Template used on first start, taken from `xiaoai-agent/agent.example.yaml` |
+
+> `/data` is the only persistent volume and contains plaintext API keys and SSH passwords. Map it to a private NAS directory only, never commit it, and do not rely on the page authentication in place of volume access control.
+
+### Run it locally
+
+```bash
+(cd agent-console && cargo run --release)
+```
+
+Open `http://127.0.0.1:8848`. Without `CONSOLE_PASSWORD` the pages are unauthenticated, which is fine only for local debugging.
+
+### Build the image
+
+Cross-compile the x86_64 binary with the default toolchain — do not reuse the `+1.96.0` from the speaker build, that toolchain only has the armv7 target installed:
+
+```bash
+cd agent-console
+cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.25
+mkdir -p /tmp/xc-image
+cp target/x86_64-unknown-linux-gnu/release/xiaoai-console /tmp/xc-image/
+cp ../xiaoai-agent/agent.example.yaml /tmp/xc-image/template.yaml
+cp Dockerfile.runtime /tmp/xc-image/Dockerfile
+docker buildx build --platform linux/amd64 -f /tmp/xc-image/Dockerfile \
+  -t cheesetree123/xiaoai-console:latest /tmp/xc-image --load
+```
+
+`Dockerfile.runtime` packages the prebuilt binary; `Dockerfile` builds from source inside the container (its context is the repository root, and `.dockerignore` excludes `target/` and other large directories).
+
+> `index.html`, `app.js`, and `styles.css` are embedded into the binary with `include_str!`, so any static asset change requires a rebuild and a bump of the `?v=` query in `index.html`; otherwise the browser keeps running the cached script.
 
 ## How It Works
 
