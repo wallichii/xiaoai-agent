@@ -6,6 +6,7 @@ mod capture;
 mod config;
 mod countdown;
 mod device;
+mod keypad;
 mod mcp;
 mod mcp_legacy_sse;
 mod music;
@@ -86,6 +87,14 @@ async fn main() -> anyhow::Result<()> {
     let mut session_check = interval(Duration::from_millis(250));
     session_check.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+    // 触摸键只读监听，不独占 evdev；节点不存在时 sender 会随线程结束被丢弃，
+    // 接收分支随即关闭，不影响其余逻辑。
+    let mut keypad_active = config.device.keypad_enabled;
+    let (keypad_tx, mut keypad_rx) = mpsc::channel(8);
+    if keypad_active {
+        keypad::spawn(keypad_tx);
+    }
+
     // 上一轮回答结束的时刻。dialog_continuous 关闭后每句话都是新的 wakeup 事件，
     // 若无条件清空 history，多轮对话的上下文永远为空。只有间隔超过 idle 超时
     // 才视为新会话。
@@ -112,19 +121,7 @@ async fn main() -> anyhow::Result<()> {
                             "WAKE native mipns"
                         );
                         if let Some(active) = active_session.take() {
-                            // abort 只在下个 await 点生效，必须先等旧任务真正退出，再掐断播放：
-                            // 旧任务末尾会 restore_after_interruption（先 take 状态再 await 恢复），
-                            // 与 interrupt 并发时可能把刚暂停的播放恢复回来，或把中断状态丢掉。
-                            // 两个 interrupt 之间仍然并行，省掉的是「串行掐两路」的时间。
-                            active.task.abort();
-                            let _ = active.task.await;
-                            let (music_interrupted, airplay_interrupted) = tokio::join!(
-                                music.interrupt_for_wake(),
-                                airplay.interrupt_for_wake()
-                            );
-                            if !music_interrupted && !airplay_interrupted {
-                                device.abort_current_output().await;
-                            }
+                            interrupt_active_session(active, &music, &airplay, &device).await;
                         }
                         cleanup_turn_leds(&device, &config.device).await;
                         // 20s 内再次唤醒视为同一段对话，保留历史；超时才重置。
@@ -181,6 +178,28 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+            keypad_event = keypad_rx.recv(), if keypad_active => {
+                let Some(press) = keypad_event else {
+                    warn!("keypad listener stopped");
+                    keypad_active = false;
+                    continue;
+                };
+                info!(press = ?press, "KEYPAD press");
+                // 没有正在进行的回答时按键完全交给原生 touchpad（播放/暂停、静音）。
+                let session_running = active_session
+                    .as_ref()
+                    .is_some_and(|active| !active.task.is_finished());
+                if !session_running {
+                    continue;
+                }
+                let active = active_session.take().expect("session was checked");
+                info!(press = ?press, "KEYPAD barge-in");
+                interrupt_active_session(active, &music, &airplay, &device).await;
+                cleanup_turn_leds(&device, &config.device).await;
+                device
+                    .blink_ready(config.device.led_listening, Duration::from_millis(250))
+                    .await;
+            }
             _ = session_check.tick() => {
                 let session_finished = active_session
                     .as_ref()
@@ -221,6 +240,27 @@ async fn reject_orphaned_turn(mut turn: SpeechTurn, speech: &SpeechHandle) {
     let turn_id = turn.id();
     let _ = turn.stop_capture().await;
     let _ = speech.finish_dialog(turn_id).await;
+}
+
+/// 掐断当前回答：先等任务真正退出，再暂停播放。
+///
+/// abort 只在下个 await 点生效，必须先等旧任务真正退出，再掐断播放：旧任务末尾会
+/// restore_after_interruption（先 take 状态再 await 恢复），与 interrupt 并发时
+/// 可能把刚暂停的播放恢复回来，或把中断状态丢掉。两个 interrupt 之间仍然并行，
+/// 省掉的是「串行掐两路」的时间。
+async fn interrupt_active_session(
+    active: ActiveSession,
+    music: &MusicService,
+    airplay: &AirPlayService,
+    device: &Device,
+) {
+    active.task.abort();
+    let _ = active.task.await;
+    let (music_interrupted, airplay_interrupted) =
+        tokio::join!(music.interrupt_for_wake(), airplay.interrupt_for_wake());
+    if !music_interrupted && !airplay_interrupted {
+        device.abort_current_output().await;
+    }
 }
 
 /// 低内存设备的 VM 水位调参。
@@ -525,6 +565,23 @@ async fn run_session(
         let llm_ms = llm_started.elapsed().as_millis() as u64;
         state.device.shut_led(led.led_thinking).await;
 
+        // 首句还在播放时先把剩余文本合成好：设备端合成一次要 4-5s，
+        // 等首句播完再合成会有明显静音空档。
+        let rest_text = reply
+            .first_sentence_len
+            .and_then(|len| reply.text.get(len..))
+            .map(str::trim)
+            .filter(|rest| !rest.is_empty())
+            .map(str::to_string);
+        let prefetched_tts = match rest_text.as_deref() {
+            Some(rest) if state.device.can_prefetch_tts() => {
+                let device = state.device.clone();
+                let rest = rest.to_string();
+                Some(tokio::spawn(async move { device.synthesize(&rest).await }))
+            }
+            _ => None,
+        };
+
         let first_play_ms = first_play.await.unwrap_or(None);
         // TTS 播放要 5-10s，足够在后台建好下一轮的流式 ASR 连接。
         {
@@ -540,12 +597,27 @@ async fn run_session(
         }
         let tts_started = Instant::now();
         let mut tts_ms = first_play_ms.unwrap_or(0);
-        if let Some(first_len) = reply.first_sentence_len {
-            // 首句已播，播放剩余部分。
-            let rest = reply.text.get(first_len..).unwrap_or("").trim();
-            if !rest.is_empty() {
-                state.device.show_led(led.led_speaking).await;
-                state.device.speak(rest).await?;
+        if let Some(rest) = rest_text {
+            // 首句已播，播放剩余部分：优先用首句播放期间预合成的文件，失败时回退整段合成。
+            state.device.show_led(led.led_speaking).await;
+            match prefetched_tts {
+                Some(task) => match task.await {
+                    Ok(Ok(path)) => {
+                        if let Err(err) = state.device.play_file(&path).await {
+                            warn!("playing prefetched TTS failed, speaking directly: {err:?}");
+                            state.device.speak(&rest).await?;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        warn!("prefetch TTS failed, speaking directly: {err:?}");
+                        state.device.speak(&rest).await?;
+                    }
+                    Err(err) => {
+                        warn!("prefetch TTS task failed, speaking directly: {err:?}");
+                        state.device.speak(&rest).await?;
+                    }
+                },
+                None => state.device.speak(&rest).await?,
             }
         } else if !reply.text.trim().is_empty() {
             state.device.show_led(led.led_speaking).await;

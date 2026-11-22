@@ -108,6 +108,12 @@ pub struct DeviceConfig {
     pub led_user_speaking: u8,
     pub led_thinking: u8,
     pub led_speaking: u8,
+    /// 触摸键打断：播放/暂停键和静音键按下时中止当前回答。
+    pub keypad_enabled: bool,
+    /// 只合成不播放的 TTS 命令，stdout 输出音频文件路径。为空表示设备不支持预合成。
+    pub tts_synth_command: String,
+    /// 播放预合成音频文件，需阻塞到播放结束。与 `tts_synth_command` 同时配置才启用。
+    pub tts_play_file_command: String,
 }
 
 impl Default for DeviceConfig {
@@ -137,6 +143,9 @@ impl Default for DeviceConfig {
             led_user_speaking: 4,
             led_thinking: 2,
             led_speaking: 5,
+            keypad_enabled: true,
+            tts_synth_command: String::new(),
+            tts_play_file_command: String::new(),
         }
     }
 }

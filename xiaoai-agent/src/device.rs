@@ -6,7 +6,7 @@ use tokio::time::sleep;
 use tracing::{debug, warn};
 
 use crate::config::DeviceConfig;
-use crate::shell::run_shell;
+use crate::shell::{run_shell, CommandResult};
 
 #[derive(Clone)]
 pub struct Device {
@@ -64,6 +64,34 @@ impl Device {
         }
     }
 
+    /// 只合成不播放，返回音频文件路径。用于在首句播放时预合成剩余文本。
+    pub async fn synthesize(&self, text: &str) -> anyhow::Result<String> {
+        let result = self
+            .run_template_output(&self.config.tts_synth_command, &[("text", text)])
+            .await?;
+        let path = result
+            .stdout
+            .lines()
+            .last()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if path.is_empty() {
+            anyhow::bail!("tts synth command printed no file path");
+        }
+        Ok(path)
+    }
+
+    /// 播放预合成文件，阻塞到播放结束，与 `speak` 的时序一致。
+    pub async fn play_file(&self, path: &str) -> anyhow::Result<()> {
+        self.run_template(&self.config.tts_play_file_command, &[("path", path)])
+            .await
+    }
+
+    pub fn can_prefetch_tts(&self) -> bool {
+        !self.config.tts_synth_command.is_empty() && !self.config.tts_play_file_command.is_empty()
+    }
+
     pub async fn show_led(&self, id: u8) {
         self.set_led("/bin/show_led", id);
     }
@@ -109,12 +137,30 @@ impl Device {
     }
 
     async fn run_template(&self, template: &str, values: &[(&str, &str)]) -> anyhow::Result<()> {
-        let mut script = template.to_string();
-        for (key, value) in values {
-            let quoted = shell_words::quote(value);
-            script = script.replace(&format!("{{{key}}}"), quoted.as_ref());
+        self.run_script(&render_template(template, values)).await
+    }
+
+    async fn run_template_output(
+        &self,
+        template: &str,
+        values: &[(&str, &str)],
+    ) -> anyhow::Result<CommandResult> {
+        let script = render_template(template, values);
+        let result = run_shell(&script)
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        if result.exit_code != 0 {
+            anyhow::bail!(
+                "command failed exit={} stderr={}",
+                result.exit_code,
+                result.stderr.trim()
+            );
         }
-        self.run_script(&script).await
+        debug!(
+            "device command ok: {}",
+            script.lines().next().unwrap_or(&script)
+        );
+        Ok(result)
     }
 
     async fn run_script(&self, script: &str) -> anyhow::Result<()> {
@@ -140,6 +186,16 @@ impl std::fmt::Debug for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Device").finish_non_exhaustive()
     }
+}
+
+/// 把 `{key}` 占位替换成 shell 安全引用的值。
+fn render_template(template: &str, values: &[(&str, &str)]) -> String {
+    let mut script = template.to_string();
+    for (key, value) in values {
+        let quoted = shell_words::quote(value);
+        script = script.replace(&format!("{{{key}}}"), quoted.as_ref());
+    }
+    script
 }
 
 /// TTS 前的文本规整。

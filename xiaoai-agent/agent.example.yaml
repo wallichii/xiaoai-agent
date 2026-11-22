@@ -16,6 +16,13 @@ device:
   led_user_speaking: 4
   led_thinking: 2
   led_speaking: 5
+  # 触摸键打断：播放/暂停键和静音键按下时中止当前回答。只读监听，不独占设备，
+  # 音量和长按复位仍由原生 touchpad 处理。节点不存在时只记一条日志。
+  keypad_enabled: true
+  # 首句播放的同时先合成剩余文本，避免句间数秒静音。两项都配置才启用；
+  # 留空时回退为原来的「逐段合成后播放」。
+  tts_synth_command: ""
+  tts_play_file_command: ""
 
 capture:
   # mipns provides 16 kHz mono signed 16-bit little-endian PCM.
