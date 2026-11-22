@@ -128,7 +128,8 @@ impl Speaker {
 
     /// 推送二进制内容（固件镜像动辄十几 MB，超时放宽）。
     pub async fn write_bytes(&self, remote_path: &str, content: &[u8]) -> anyhow::Result<()> {
-        self.write_bytes_with_timeout(remote_path, content, 300).await
+        self.write_bytes_with_timeout(remote_path, content, 300)
+            .await
     }
 
     async fn write_bytes_with_timeout(
@@ -145,10 +146,7 @@ impl Speaker {
         let mut child = cmd.spawn().context("spawn ssh failed")?;
         {
             let mut stdin = child.stdin.take().context("ssh stdin missing")?;
-            stdin
-                .write_all(content)
-                .await
-                .context("写入远端文件失败")?;
+            stdin.write_all(content).await.context("写入远端文件失败")?;
             stdin.flush().await.ok();
         }
         let output = tokio::time::timeout(Duration::from_secs(timeout_s), child.wait_with_output())
@@ -254,7 +252,8 @@ impl Speaker {
     }
 
     pub async fn agent_status(&self) -> anyhow::Result<Output> {
-        self.run(&format!("{} status", sh_quote(&self.launcher))).await
+        self.run(&format!("{} status", sh_quote(&self.launcher)))
+            .await
     }
 
     pub async fn push_config(&self, yaml: &str) -> anyhow::Result<()> {

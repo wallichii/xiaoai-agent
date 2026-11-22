@@ -30,7 +30,9 @@ pub fn parse_time(
         }
         naive
     } else {
-        return Err(format!("无法解析时间 \"{raw}\"，支持 HH:MM 或 YYYY-MM-DD HH:MM"));
+        return Err(format!(
+            "无法解析时间 \"{raw}\"，支持 HH:MM 或 YYYY-MM-DD HH:MM"
+        ));
     };
     let ts = tz
         .from_local_datetime(&naive)

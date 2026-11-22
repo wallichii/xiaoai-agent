@@ -213,7 +213,9 @@ mod tests {
 
     #[test]
     fn rejects_aliyun_without_key() {
-        let cfg = config(json!({"agent": {"web_search": {"enabled": true, "backend": "aliyun", "aliyun_engine": "Generic", "api_key": ""}}}));
+        let cfg = config(
+            json!({"agent": {"web_search": {"enabled": true, "backend": "aliyun", "aliyun_engine": "Generic", "api_key": ""}}}),
+        );
         let err = validate(&cfg).unwrap_err().to_string();
         assert!(err.contains("api_key"), "{err}");
     }

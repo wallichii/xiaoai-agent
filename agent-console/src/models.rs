@@ -55,7 +55,12 @@ pub async fn list_models(
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("初始化 HTTP 客户端失败: {err}")))?;
+        .map_err(|err| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("初始化 HTTP 客户端失败: {err}"),
+            )
+        })?;
     let response = client
         .get(&url)
         .bearer_auth(&key)
@@ -72,8 +77,9 @@ pub async fn list_models(
             format!("{url} 返回 {status}: {detail}"),
         ));
     }
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, format!("返回内容不是 JSON: {err}")))?;
+    let value: Value = serde_json::from_str(&text).map_err(|err| {
+        ApiError::new(StatusCode::BAD_GATEWAY, format!("返回内容不是 JSON: {err}"))
+    })?;
     let models = extract_ids(&value);
     if models.is_empty() {
         return Err(ApiError::new(

@@ -45,7 +45,12 @@ pub struct SpeakerRegistry {
 }
 
 impl SpeakerRegistry {
-    pub fn new(file: PathBuf, root: PathBuf, legacy: LegacyPaths, defaults: SpeakerSettings) -> Self {
+    pub fn new(
+        file: PathBuf,
+        root: PathBuf,
+        legacy: LegacyPaths,
+        defaults: SpeakerSettings,
+    ) -> Self {
         let state = match read_registry(&file) {
             Some(state) => state,
             None => {
@@ -79,7 +84,10 @@ impl SpeakerRegistry {
     }
 
     pub fn snapshot(&self) -> RegistryFile {
-        self.state.read().map(|state| state.clone()).unwrap_or_default()
+        self.state
+            .read()
+            .map(|state| state.clone())
+            .unwrap_or_default()
     }
 
     pub fn active(&self) -> Option<SpeakerSettings> {
@@ -151,7 +159,11 @@ impl SpeakerRegistry {
                 anyhow::bail!("没有这台音箱: {id}");
             }
             if state.active == id {
-                state.active = state.items.first().map(|item| item.id.clone()).unwrap_or_default();
+                state.active = state
+                    .items
+                    .first()
+                    .map(|item| item.id.clone())
+                    .unwrap_or_default();
             }
         }
         // 只从名单里移除，数据目录保留，误删后还能手动找回。
@@ -228,7 +240,11 @@ fn unique_id_raw(seen: &[String], host: &str) -> String {
         .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
         .collect();
     let base = base.trim_matches('-').to_string();
-    let base = if base.is_empty() { "speaker".to_string() } else { base };
+    let base = if base.is_empty() {
+        "speaker".to_string()
+    } else {
+        base
+    };
     if !seen.iter().any(|id| id == &base) {
         return base;
     }
@@ -256,11 +272,7 @@ fn migrate(legacy: &LegacyPaths, dir: &Path) {
             let _ = fs::create_dir_all(parent);
         }
         match fs::rename(source, &target) {
-            Ok(()) => tracing::info!(
-                "已迁移 {} → {}",
-                source.display(),
-                target.display()
-            ),
+            Ok(()) => tracing::info!("已迁移 {} → {}", source.display(), target.display()),
             Err(err) => tracing::warn!(
                 "迁移 {} → {} 失败: {err}",
                 source.display(),
@@ -317,7 +329,10 @@ mod tests {
         assert_eq!(state.items[0].id, "192-168-1-10");
         assert_eq!(state.active, state.items[0].id);
         let paths = registry.paths(&state.items[0].id);
-        assert_eq!(fs::read_to_string(&paths.config).unwrap(), "llm:\n  model: a\n");
+        assert_eq!(
+            fs::read_to_string(&paths.config).unwrap(),
+            "llm:\n  model: a\n"
+        );
         assert!(paths.history.exists());
         let _ = fs::remove_dir_all(&root);
     }
