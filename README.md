@@ -11,7 +11,7 @@
 与 Open-XiaoAI 和 [MiGPT](https://github.com/idootop/mi-gpt) 项目不同，XiaoAI Agent 无需部署专门的服务端运行 Agent，也不会与原生小爱同学抢麦、抢答或触发小米云端控制。
 当前目标机型是 **小爱音箱 Pro（LX06）**，在本仓库开发并在固件 `1.94.13` 上实机验证；上游验证过的 Xiaomi 智能音箱 Pro（OH2P）固件 `1.62.2` 同样可用。其他型号和固件版本需要自行适配并承担风险。
 
-https://github.com/user-attachments/assets/b12d71b7-6734-4166-a2fe-959f82273702
+https://github.com/user-attachments/assets/9e82b9a4-459a-468e-83ea-0707c245daf3
 
 ## 特性
 
@@ -21,7 +21,7 @@ https://github.com/user-attachments/assets/b12d71b7-6734-4166-a2fe-959f82273702
 - 低时延对话：ASR 支持边录边识的实时 WebSocket 后端，回复按首句切分，第一句识别完成即开始播报，不必等整段回答生成。
 - 支持工具和设备控制：使用现代 Agent 框架支撑，内置时间、天气、网络搜索、闹钟与倒计时工具；音乐支持 Navidrome、QQ 音乐和网易云，并可通过 Home Assistant MCP 控制智能家居。
 - 支持 AirPlay 音频输出：音箱可以作为 AirPlay 音频接收端，播放来自 iPhone、iPad、Mac 等设备的音频流。
-- 配套 Web 配置控制台：`agent-console/` 把 `agent.yaml` 的编辑、推送、重启搬进浏览器，还支持多音箱管理、闹钟与倒计时、问答历史、`xiaoai-agent.gz` 上传回滚，以 Docker 镜像跑在 NAS 上。
+- 配套 Web 配置控制台：`agent-console/` 把 `agent.yaml` 的编辑、推送、重启搬进浏览器，还支持多音箱管理、闹钟与倒计时、问答历史、固件运行日志查看搜索导出、`xiaoai-agent.gz` 上传回滚，以 Docker 镜像跑在 NAS 上。
 - 针对 118MB 内存设备的稳定性处理：原生语音前端加入 OOM 保护、抬高内核低水位、启动前先释放空间，避免唤醒通路被内核献祭。
 - 保留音箱其它系统能力：麦克风输入会被 `xiaoai-agent` 接管，但蓝牙网关等非语音对话服务不受到影响，且 LED 指示灯动态可以自定义控制。
 
@@ -57,7 +57,7 @@ https://github.com/user-attachments/assets/b12d71b7-6734-4166-a2fe-959f82273702
 
 **配置控制台**
 
-- 新增 `agent-console/`：浏览器表单编辑 `agent.yaml` 并推送重启，支持多音箱、闹钟与倒计时、问答历史、Agent 镜像上传与回滚，交付为 NAS 上的 Docker 镜像，详见「Web 配置控制台」。
+- 新增 `agent-console/`：浏览器表单编辑 `agent.yaml` 并推送重启，支持多音箱、闹钟与倒计时、问答历史、固件运行日志查看搜索导出、Agent 镜像上传与回滚，交付为 NAS 上的 Docker 镜像，详见「Web 配置控制台」。
 
 机型差异与运行时约束集中在 [AGENTS.md](AGENTS.md)。
 
@@ -361,6 +361,7 @@ rm -f /tmp/xiaoai-agent/xiaoai-agent
 
 - Agent 日志：`/tmp/xiaoai-agent/xiaoai-agent.log`。刻意放在 `/tmp`，避免在 NAND 上写日志；重启即清空。
 - 启动脚本日志：`/data/open-xiaoai/xiaoai-agent-launcher.log`，记录原生服务接管、回滚和 PID 变化。
+- 本项目三份日志（Agent、TTS 播报、启动脚本）由 `start-agent.sh` 按一周轮转成同目录下的 `<日志>.<时间戳>.gz`，各保留最近 4 份；轮转时钟存在 `/data/open-xiaoai/.logrotate-last`，跨重启保持周期。未满一周但撞到体积上限（Agent 5MB、TTS 2MB、启动脚本 128KB，可用 `XIAOAI_*_LOG_MAX_BYTES` 覆盖）时也会提前轮转。固件自己的 `/data/log/messages.N.gz` 由固件的 `easy_logcut` 管理，不受这里影响。
 - 运行状态：`/data/open-xiaoai/start-agent.sh status`；进程用 `pidof xiaoai-agent` 查。
 - 原生语音前端的进程名是 `mipns-*`（例如 `mipns-xiaomi`），`pidof mipns` 查不到属于正常现象。
 - 麦克风通路是否已交给 Agent：`grep speech.usock /proc/mounts`，能看到这条 bind 挂载说明保护已生效；再用 `ps | grep -v grep | grep mipns` 确认原生前端进程仍然存活。
@@ -376,6 +377,7 @@ rm -f /tmp/xiaoai-agent/xiaoai-agent
 - **设备连接**：管理多台音箱的地址与 SSH 口令，随时切换当前操作对象。每台音箱的配置、历史、固件和备份各自存放在 `/data/speakers/<id>/`。
 - **闹钟**：列出并通过设备 ubus 接口增删闹钟、启停倒计时，不必登录音箱。
 - **问答历史**：Agent 只把问答写在音箱的 `/tmp` 日志里（重启即清空），控制台每 60 秒解析一次并持久化到 NAS，页面支持关键词、时间区间筛选和分页。
+- **固件日志**：只读查看音箱上的固件 syslog（`/var/log/messages`）、Agent 运行日志、TTS 播报日志、`/data` 上的启动器日志，以及两类轮转归档——固件 `easy_logcut` 产出的 `/data/log/messages.N.gz` 和本项目按一周轮转出来的 `*.log.<时间戳>.gz`；支持关键词过滤（字面量匹配、命中高亮）、尾部行数（200～10000 行）和导出成 `.log` 文件。控制台不写设备上的任何文件，路径也有白名单限制，只能读这些日志目录。
 - **固件部署**：上传交叉编译并 gzip 过的 `xiaoai-agent.gz`（只接受 gzip，最大 32 MB），暂存到 NAS 并保留上一版，推送后重启 Agent，失败自动回滚。
 - **部署**：把 NAS 上的 `agent.yaml` 推送到当前音箱并重启，推送前先把设备上正在运行的配置备份到 NAS，失败自动回滚，同时回读运行状态和日志尾部。
 

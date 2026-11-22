@@ -17,6 +17,13 @@ const state = {
   speakerSettings: null,
   speakers: null,
   connNew: false,
+  syslogSource: '/var/log/messages',
+  syslogCustom: '',
+  syslogQuery: '',
+  syslogLines: 500,
+  syslogText: '',
+  syslogError: '',
+  syslogSources: null,
 };
 
 const VIEWS = [
@@ -251,6 +258,12 @@ const VIEWS = [
     custom: 'history',
   },
   {
+    id: 'syslog',
+    title: '固件日志',
+    note: '通过 SSH 只读查看音箱的固件 syslog 与 agent 运行日志，支持关键词过滤和导出。/var/log 在 tmpfs 上，重启即清空；固件归档在 /data/log（syslog-ng 每 5 分钟检查，超 1MB 轮转为 messages.N.gz，总占用约 2MB 封顶）。本项目的 agent/TTS/启动器日志按一周轮转成同目录的 .gz，各保留 4 份，另有体积兜底上限。',
+    custom: 'syslog',
+  },
+  {
     id: 'conn',
     title: '设备连接',
     note: '音箱的 SSH 连接参数与设备路径。保存后立即生效，并持久化在 NAS 卷的 /data/speaker.json（权限 600）。',
@@ -407,6 +420,7 @@ function renderPanel() {
   if (view.custom === 'alarms') { renderAlarms(view); return; }
   if (view.custom === 'conn') { renderConn(view); return; }
   if (view.custom === 'history') { renderHistory(view); return; }
+  if (view.custom === 'syslog') { renderSyslog(view); return; }
   if (view.custom === 'firmware') { renderFirmware(view); return; }
   if (view.custom === 'deploy') { renderDeploy(view); return; }
   const header = `<h2>${esc(view.title)}</h2><p class="section-note">${esc(view.note || '')}</p>`;
@@ -1138,6 +1152,186 @@ async function syncHistoryFromDevice() {
     button.disabled = false;
     button.textContent = original;
   }
+}
+
+async function renderSyslog(view) {
+  const source = state.syslogSource || '/var/log/messages';
+  const custom = state.syslogCustom || '';
+  const q = state.syslogQuery || '';
+  const lines = state.syslogLines || 500;
+  const sizeOptions = [200, 500, 2000, 10000]
+    .map(size => `<option value="${size}"${size === lines ? ' selected' : ''}>${size} 行</option>`)
+    .join('');
+  const options = syslogSourceOptions(source, custom);
+  const pathList = syslogFixedSources()
+    .concat(state.syslogSources && state.syslogSources.rotated || [])
+    .map(item => `<option value="${esc(item.path)}"></option>`).join('');
+  $('panel').innerHTML = `<h2>${esc(view.title)}</h2><p class="section-note">${esc(view.note)}</p>
+    <div class="card"><h3>查看与搜索</h3>
+      <div class="grid">
+        <div class="field"><label>日志文件</label><select id="sysSource">${options}</select></div>
+        <div class="field"><label>自定义路径（可选）</label>
+          <input type="text" id="sysCustom" value="${esc(custom)}" placeholder="/var/log/messages 或 /data/log/messages.0.gz" spellcheck="false" list="sysPaths">
+          <datalist id="sysPaths">${pathList}</datalist>
+        </div>
+      </div>
+      <div class="field" style="margin-top:12px"><label>关键词（字面量匹配，留空显示全部）</label>
+        <div class="inline-row">
+          <input type="text" id="sysQuery" value="${esc(q)}" placeholder="例如 mipns、error、kernel" spellcheck="false">
+        </div>
+      </div>
+      <div style="margin-top:12px; display:flex; gap:8px; flex-wrap:wrap; align-items:center">
+        <button type="button" class="primary" id="sysLoad">读取 / 搜索</button>
+        <button type="button" class="ghost" id="sysDownload">导出当前内容</button>
+        <label class="muted">显示尾部 <select id="sysLines" style="width:auto">${sizeOptions}</select></label>
+        <span class="muted" id="sysInfo"></span>
+      </div>
+    </div>
+    <div class="card"><h3>日志内容</h3>
+      <pre id="sysPre" class="syslog" style="max-height:60vh; overflow:auto; font-size:12px; line-height:1.5"><div class="empty">选择日志文件后点『读取 / 搜索』。</div></pre>
+    </div>`;
+  $('sysSource').addEventListener('change', event => {
+    state.syslogSource = event.target.value;
+    if (event.target.value !== '__custom__') {
+      state.syslogCustom = '';
+      $('sysCustom').value = '';
+    }
+  });
+  $('sysCustom').addEventListener('input', event => {
+    state.syslogCustom = event.target.value.trim();
+  });
+  $('sysCustom').addEventListener('change', event => {
+    state.syslogCustom = event.target.value.trim();
+    if (state.syslogCustom) state.syslogSource = '__custom__';
+  });
+  $('sysQuery').addEventListener('input', event => {
+    state.syslogQuery = event.target.value;
+  });
+  $('sysQuery').addEventListener('keydown', event => { if (event.key === 'Enter') loadSyslog(true); });
+  $('sysLoad').addEventListener('click', () => loadSyslog(true));
+  $('sysLines').addEventListener('change', event => {
+    state.syslogLines = Number(event.target.value) || 500;
+    loadSyslog();
+  });
+  $('sysDownload').addEventListener('click', downloadSyslog);
+  await loadSyslog();
+}
+
+/// 下拉框选项：固定日志源 + 轮转归档（首次进入时异步补进 datalist 与分组）。
+function syslogSourceOptions(source, custom) {
+  const fixed = syslogFixedSources().map(item =>
+    `<option value="${esc(item.path)}"${!custom && item.path === source ? ' selected' : ''}>${esc(item.label)} · ${esc(item.path)}</option>`
+  ).join('');
+  const items = (state.syslogSources && state.syslogSources.rotated) || [];
+  const optionFor = item => {
+    const kb = (item.size / 1024).toFixed(0);
+    return `<option value="${esc(item.path)}"${!custom && item.path === source ? ' selected' : ''}>归档 ${esc(item.name)} · ${kb} KB · ${esc(item.mtime)}</option>`;
+  };
+  const groupBy = kind => items
+    .filter(item => (item.kind || 'firmware') === kind)
+    .map(optionFor)
+    .join('');
+  const firmware = groupBy('firmware');
+  const weekly = groupBy('weekly');
+  const customSelected = custom || source === '__custom__' ? ' selected' : '';
+  const chosen = custom && !customSelected ? `<option value="${esc(custom)}" selected>${esc(custom)}</option>` : '';
+  return `${fixed}${chosen}
+    <option value="__custom__"${customSelected}>自定义路径…</option>
+    ${firmware ? `<optgroup label="固件 /data/log 归档">${firmware}</optgroup>` : ''}
+    ${weekly ? `<optgroup label="一周轮转归档">${weekly}</optgroup>` : ''}`;
+}
+
+function syslogFixedSources() {
+  return state.syslogSources && state.syslogSources.sources
+    ? state.syslogSources.sources
+    : [{ path: '/var/log/messages', label: '固件 syslog（实时，重启后清空）' }];
+}
+
+function syslogChosenPath() {
+  if (state.syslogSource === '__custom__') return state.syslogCustom;
+  return state.syslogCustom || state.syslogSource;
+}
+
+async function loadSyslog(notify = false) {
+  const pre = $('sysPre');
+  const info = $('sysInfo');
+  const path = syslogChosenPath();
+  if (!path) {
+    if (pre) pre.innerHTML = '<div class="empty">请选择或填写日志文件路径。</div>';
+    return;
+  }
+  if (pre) pre.innerHTML = '<div class="empty">读取中…</div>';
+  if (state.syslogSources === null) {
+    state.syslogSources = await api('/api/syslog/sources').catch(() => ({ sources: [], rotated: [] }));
+    // 归档列表到手后重建下拉框，保持当前选择不变。
+    if (state.view === 'syslog' && $('sysSource')) {
+      $('sysSource').innerHTML = syslogSourceOptions(state.syslogSource, state.syslogCustom);
+    }
+  }
+  const params = new URLSearchParams({ path, lines: String(state.syslogLines || 500) });
+  const q = (state.syslogQuery || '').trim();
+  if (q) params.set('q', q);
+  let data;
+  try {
+    data = await api(`/api/syslog?${params}`);
+    state.syslogText = data.text || '';
+    state.syslogError = '';
+  } catch (error) {
+    state.syslogText = '';
+    state.syslogError = error.message;
+  }
+  if (state.view !== 'syslog' || !$('sysPre')) return;
+  const node = $('sysPre');
+  if (state.syslogError) {
+    node.innerHTML = `<div class="empty">读取失败：${esc(state.syslogError)}</div>`;
+    if (info) info.textContent = '';
+    if (notify) toast(`读取失败：${state.syslogError}`, 'bad');
+    return;
+  }
+  const kb = (state.syslogText.length / 1024).toFixed(1);
+  node.innerHTML = state.syslogText.trim()
+    ? syslogHighlight(state.syslogText, q)
+    : '<div class="empty">没有内容（文件为空或没有匹配行）。</div>';
+  node.scrollTop = node.scrollHeight;
+  const truncated = state.syslogText.length >= 2 * 1024 * 1024 - 512;
+  if (info) info.textContent = `${path} · ${data.lines} 行 / ${kb} KB${truncated ? '（已截断，仅保留末尾 2MB）' : ''}`;
+  if (notify) toast(`已读取 ${data.lines} 行`, 'ok');
+}
+
+/// 按行转义后高亮关键词（大小写不敏感的字面量匹配）。
+function syslogHighlight(text, query) {
+  const render = typeof query === 'string' && query
+    ? line => {
+        const lower = line.toLowerCase();
+        const needle = query.toLowerCase();
+        let out = '';
+        let index = 0;
+        for (;;) {
+          const at = lower.indexOf(needle, index);
+          if (at < 0) return out + esc(line.slice(index));
+          out += esc(line.slice(index, at)) + `<mark>${esc(line.slice(at, at + needle.length))}</mark>`;
+          index = at + needle.length;
+        }
+      }
+    : esc;
+  return text.split('\n').map(render).join('\n');
+}
+
+function downloadSyslog() {
+  if (!state.syslogText) {
+    toast('当前没有可导出的内容', 'bad');
+    return;
+  }
+  const path = syslogChosenPath() || 'syslog';
+  const base = path.split('/').pop().replace(/\.gz$/, '') || 'syslog';
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
+  const blob = new Blob([state.syslogText], { type: 'text/plain;charset=utf-8' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `${base}-${stamp}.log`;
+  link.click();
+  URL.revokeObjectURL(link.href);
+  toast(`已导出 ${state.syslogText.split('\n').length} 行`, 'ok');
 }
 
 async function renderFirmware(view) {

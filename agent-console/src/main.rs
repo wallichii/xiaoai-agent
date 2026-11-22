@@ -9,6 +9,7 @@ mod models;
 mod speaker;
 mod speaker_settings;
 mod speakers;
+mod syslog;
 mod validate;
 
 use std::collections::HashMap;
@@ -228,6 +229,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/alarms/action", post(alarm_action))
         .route("/api/alarms/{kind}/{id}", delete(delete_alarm))
         .route("/api/countdowns", post(create_countdown))
+        .route("/api/syslog/sources", get(syslog_sources))
+        .route("/api/syslog", get(syslog_read))
         // 固件镜像走 multipart，默认 2MB 限制不够。
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .route_layer(middleware::from_fn_with_state(auth, basic_auth))
@@ -1180,6 +1183,54 @@ async fn create_countdown(
         .await
         .map_err(ApiError::device)?;
     Ok(Json(json!({ "ok": true })))
+}
+
+/// 固件日志的可选来源：固定路径 + 固件与本项目各自的轮转归档。
+async fn syslog_sources(State(state): State<AppState>) -> ApiResult {
+    let speaker = current_speaker(&state).await;
+    if speaker.host.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "未配置音箱地址，请先在『设备连接』里填写",
+        ));
+    }
+    let archives = syslog::archives(&speaker).await.map_err(ApiError::device)?;
+    Ok(Json(json!({ "sources": syslog::sources(), "rotated": archives })))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SyslogQuery {
+    path: String,
+    q: String,
+    lines: Option<usize>,
+}
+
+/// 读取（并按需过滤）远端日志尾部，返回纯文本供页面展示与导出。
+async fn syslog_read(
+    State(state): State<AppState>,
+    Query(params): Query<SyslogQuery>,
+) -> ApiResult {
+    let speaker = current_speaker(&state).await;
+    if speaker.host.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "未配置音箱地址，请先在『设备连接』里填写",
+        ));
+    }
+    if let Err(err) = syslog::check_path(&params.path) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, err.to_string()));
+    }
+    let lines = params.lines.unwrap_or(500).clamp(1, 20000);
+    let text = syslog::read(&speaker, &params.path, &params.q, lines, 2 * 1024 * 1024)
+        .await
+        .map_err(ApiError::device)?;
+    Ok(Json(json!({
+        "path": params.path,
+        "text": text,
+        "bytes": text.len(),
+        "lines": text.lines().count(),
+    })))
 }
 
 async fn create_scheduled(state: &AppState, body: &Value) -> ApiResult {

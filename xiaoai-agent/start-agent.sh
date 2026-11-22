@@ -28,6 +28,19 @@ START_TIMEOUT=${XIAOAI_START_TIMEOUT:-30}
 WATCHDOG_INTERVAL=${XIAOAI_WATCHDOG_INTERVAL:-5}
 PNS_PROCESS_NAMES="mipns-xiaomi mipns-sai mipns-gmems mipns-siot mipns-aispeech mipns-horizon mipns-nuance"
 RUST_LOG=${RUST_LOG:-info}
+LAUNCHER_LOG=$AGENT_HOME/xiaoai-agent-launcher.log
+TTS_LOG=$RUNTIME_DIR/tts.log
+# 日志按一周轮转：满一周（或提前撞到体积上限）就 gzip 成历史档并原地清空，
+# 每份日志保留最近 4 个档，约等于四周。轮转时钟存在 /data，重启不丢，
+# 只在第一次建立和每次轮转时写一次；小时级节流文件放 tmpfs，不增加 NAND 写入。
+LOG_ROTATE_SECONDS=604800
+LOG_ROTATE_STAMP=$AGENT_HOME/.logrotate-last
+LOG_ROTATE_CHECK=$RUNTIME_DIR/.logrotate-check
+LOG_KEEP=4
+# 未轮转时的兜底上限：agent/tts 在 tmpfs（共 60MB），launcher 在 /data（只剩几 MB）。
+AGENT_LOG_MAX_BYTES=${XIAOAI_AGENT_LOG_MAX_BYTES:-5242880}
+TTS_LOG_MAX_BYTES=${XIAOAI_TTS_LOG_MAX_BYTES:-2097152}
+LAUNCHER_LOG_MAX_BYTES=${XIAOAI_LAUNCHER_LOG_MAX_BYTES:-131072}
 case "$0" in
     /*) LAUNCHER=$0 ;;
     *) LAUNCHER=$(pwd)/$0 ;;
@@ -40,6 +53,77 @@ log() {
 fail() {
     log "error: $*" >&2
     return 1
+}
+
+log_bytes() {
+    [ -f "$1" ] || { printf '0\n'; return 0; }
+    wc -c <"$1" 2>/dev/null | tr -d ' '
+}
+
+# 每份日志最多保留 LOG_KEEP 个历史档；档名带时间戳，字典序即时间序。
+prune_log_archives() {
+    prefix=$1
+    count=$(ls -1 "$prefix".*.gz 2>/dev/null | wc -l)
+    [ "$count" -gt "$LOG_KEEP" ] || return 0
+    ls -1 "$prefix".*.gz 2>/dev/null | sort | head -n $((count - LOG_KEEP)) |
+        while read -r old; do
+            rm -f "$old"
+        done
+}
+
+# agent 以 O_APPEND 持有日志 fd，只能原地清空，不能 mv 走当前文件。
+rotate_log() {
+    file=$1
+    [ -s "$file" ] || return 0
+    archive="$file.$(date +%Y%m%d%H%M%S).gz"
+    gzip -9 -c "$file" >"$archive" 2>/dev/null || {
+        rm -f "$archive"
+        return 0
+    }
+    : >"$file" 2>/dev/null
+    log "rotated $file to $(basename "$archive")"
+    prune_log_archives "$file"
+}
+
+logs_over_capacity() {
+    [ "$(log_bytes "$AGENT_LOG")" -gt "$AGENT_LOG_MAX_BYTES" ] && return 0
+    [ "$(log_bytes "$TTS_LOG")" -gt "$TTS_LOG_MAX_BYTES" ] && return 0
+    [ "$(log_bytes "$LAUNCHER_LOG")" -gt "$LAUNCHER_LOG_MAX_BYTES" ] && return 0
+    return 1
+}
+
+# 轮转时钟第一次落盘只建立基线，满一周才真正轮转；写失败（/data 异常）就不再重试，
+# 由体积兜底负责限制。
+log_rotate_due() {
+    now=$(date +%s)
+    if [ ! -f "$LOG_ROTATE_STAMP" ]; then
+        printf '%s\n' "$now" >"$LOG_ROTATE_STAMP" 2>/dev/null
+        return 1
+    fi
+    last=$(head -n 1 "$LOG_ROTATE_STAMP" 2>/dev/null | tr -d ' \n\r')
+    case "$last" in
+        '' | *[!0-9]*) last=0 ;;
+    esac
+    [ "$last" -gt 0 ] || return 1
+    [ "$now" -ge $((last + LOG_ROTATE_SECONDS)) ] || return 1
+    printf '%s\n' "$now" >"$LOG_ROTATE_STAMP" 2>/dev/null
+    return 0
+}
+
+rotate_logs() {
+    rotate_log "$AGENT_LOG"
+    rotate_log "$TTS_LOG"
+    rotate_log "$LAUNCHER_LOG"
+}
+
+# 启动时和看门狗里都会调用，按小时节流（约一周一次的 NAND 写入，其余只读）。
+maybe_rotate_logs() {
+    hour=$(date +%Y%m%d%H)
+    [ "$(head -n 1 "$LOG_ROTATE_CHECK" 2>/dev/null)" = "$hour" ] && return 0
+    printf '%s\n' "$hour" >"$LOG_ROTATE_CHECK" 2>/dev/null
+    if log_rotate_due || logs_over_capacity; then
+        rotate_logs
+    fi
 }
 
 # 接管语音链路后这些固件服务不再需要，停掉可给 agent 和 TTS 腾出约 5MB 内存
@@ -257,6 +341,7 @@ start_watchdog() {
         trap '' HUP
         trap 'exit 0' INT TERM
         while sleep "$WATCHDOG_INTERVAL"; do
+            maybe_rotate_logs
             reason=
             if ! kill -0 "$agent_pid" 2>/dev/null; then
                 reason="agent process exited"
@@ -271,10 +356,10 @@ start_watchdog() {
             [ -n "$reason" ] || continue
             log "$reason; restarting the runtime takeover"
             rm -f "$WATCHDOG_PID_FILE"
-            "$LAUNCHER" restart >>"$AGENT_HOME/xiaoai-agent-launcher.log" 2>&1
+            "$LAUNCHER" restart >>"$LAUNCHER_LOG" 2>&1
             exit
         done
-    ) </dev/null >>"$AGENT_HOME/xiaoai-agent-launcher.log" 2>&1 &
+    ) </dev/null >>"$LAUNCHER_LOG" 2>&1 &
     printf '%s\n' "$!" >"$WATCHDOG_PID_FILE"
 }
 
@@ -436,6 +521,7 @@ start_agent() {
         return 1
     fi
 
+    maybe_rotate_logs
     log "starting $AGENT_BIN"
     RUST_LOG="$RUST_LOG" "$AGENT_BIN" -c "$AGENT_CONFIG" >>"$AGENT_LOG" 2>&1 &
     agent_pid=$!

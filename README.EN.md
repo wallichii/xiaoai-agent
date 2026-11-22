@@ -11,7 +11,7 @@ An independent voice Agent that runs directly on XiaoAI speakers. With external 
 Unlike Open-XiaoAI and [MiGPT](https://github.com/idootop/mi-gpt), XiaoAI Agent does not require a dedicated server for running the Agent, does not compete with the native XiaoAI assistant for microphone input or answers, and does not trigger Xiaomi cloud-side device control.
 At the moment, it has only been successfully tested on Xiaomi Smart Speaker Pro (OH2P) firmware `1.62.2`. Other models and firmware versions require your own adaptation and are used at your own risk.
 
-https://github.com/user-attachments/assets/b12d71b7-6734-4166-a2fe-959f82273702
+https://github.com/user-attachments/assets/9e82b9a4-459a-468e-83ea-0707c245daf3
 
 ## Features
 
@@ -20,7 +20,7 @@ https://github.com/user-attachments/assets/b12d71b7-6734-4166-a2fe-959f82273702
 - Reuses native device audio capabilities: it uses the firmware's built-in resident wake word and VPM audio callback mechanism for a polished audio experience; continuous conversation, VAD, interruption, echo cancellation, and recording during playback are supported.
 - Supports tools and device control: it uses a modern Agent framework and includes built-in time, weather, web search, and Navidrome music playback tools, and can control smart home devices through Home Assistant MCP.
 - Supports AirPlay audio output: the speaker can act as an AirPlay audio receiver and play audio streams from iPhone, iPad, Mac, and other devices.
-- Ships with a web configuration console: `agent-console/` moves editing, pushing, and restarting `agent.yaml` into the browser, and adds multi-speaker management, alarms and countdowns, Q&A history, and `xiaoai-agent.gz` deployment with automatic rollback. It runs as a Docker image on a NAS.
+- Ships with a web configuration console: `agent-console/` moves editing, pushing, and restarting `agent.yaml` into the browser, and adds multi-speaker management, alarms and countdowns, Q&A history, firmware log viewing/search/export, and `xiaoai-agent.gz` deployment with automatic rollback. It runs as a Docker image on a NAS.
 - Preserves other system capabilities of the speaker: microphone input is taken over by `xiaoai-agent`, but non-voice-conversation services such as the Bluetooth gateway are not affected, and LED indicator animations can be customized.
 
 ## Repository Structure
@@ -176,6 +176,7 @@ The pages are grouped by function:
 - **Speakers**: manage several devices with their own address and SSH password and switch the active one at any time. Each device keeps its own configuration, history, firmware, and backups under `/data/speakers/<id>/`.
 - **Alarms**: list alarms and countdowns through the device ubus interface and create, delete, or stop them without logging into the speaker.
 - **Q&A history**: the Agent only writes conversations to the speaker's `/tmp` log (cleared on reboot), so the console parses that log every 60 seconds and persists the history on the NAS, with keyword and time-range filters plus pagination.
+- **Firmware logs**: read-only view of the speaker's firmware syslog (`/var/log/messages`), the Agent runtime log, the TTS log, the launcher log on `/data`, and both kinds of rotated archives: `messages.N.gz` produced by the firmware's `easy_logcut` under `/data/log`, plus this project's weekly `*.log.<timestamp>.gz` archives kept next to each log. Supports literal keyword filtering with highlighting, a tail size of 200-10000 lines, and exporting the result as a `.log` file. The console never writes to the device and only allows paths inside those log directories.
 - **Firmware deployment**: upload the cross-compiled, gzipped `xiaoai-agent.gz` (gzip only, up to 32 MB), keep the previous build on the NAS, restart the Agent after pushing, and roll back automatically on failure.
 - **Deploy**: push the NAS `agent.yaml` to the active speaker and restart the Agent. The configuration currently running on the device is backed up to the NAS first, failures roll back automatically, and status plus the log tail are read back.
 

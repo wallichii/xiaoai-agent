@@ -135,7 +135,13 @@ boot. The expansion is skipped while the image is not newer than the extracted
 binary (`[ "$AGENT_BIN" -nt "$AGENT_IMAGE" ]`), so when a freshly pushed binary
 appears not to run, delete `/tmp/xiaoai-agent/xiaoai-agent` before restarting.
 Logs: agent at `/tmp/xiaoai-agent/xiaoai-agent.log` (deliberately on tmpfs),
-launcher at `/data/open-xiaoai/xiaoai-agent-launcher.log`.
+launcher at `/data/open-xiaoai/xiaoai-agent-launcher.log`. `start-agent.sh`
+rotates the agent, TTS and launcher logs once a week (clock in
+`/data/open-xiaoai/.logrotate-last`, size caps as a fallback) into
+`<log>.<timestamp>.gz` beside each log, keeping the 4 newest archives; because
+the agent holds its log fd open with `O_APPEND`, rotation must gzip plus truncate
+in place and never `mv` the current file. The firmware's own `/data/log` rotation
+(`easy_logcut`) is untouched.
 
 LX06's stock `tts_play.sh` calls a `my_log` function that does not exist in this
 firmware, so `device.tts_command` points at `/data/open-xiaoai/tts.sh`, a
