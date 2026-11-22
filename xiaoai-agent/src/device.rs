@@ -25,10 +25,11 @@ impl Device {
     }
 
     pub async fn speak(&self, text: &str) -> anyhow::Result<()> {
+        let text = normalize_for_tts(text);
         if text.trim().is_empty() {
             return Ok(());
         }
-        self.run_template(&self.config.tts_command, &[("text", text)])
+        self.run_template(&self.config.tts_command, &[("text", text.as_str())])
             .await
     }
 
@@ -138,5 +139,97 @@ impl Device {
 impl std::fmt::Debug for Device {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Device").finish_non_exhaustive()
+    }
+}
+
+/// TTS 前的文本规整。
+///
+/// 模型经常在数字和单位之间插空格（「25 分」）或用换行分句，合成引擎会把这类
+/// 空白当成停顿，听起来像「25（停）分」。这里把中文前后的空白去掉，其余换行
+/// 换成逗号，保证数字和单位连着读。
+fn normalize_for_tts(text: &str) -> String {
+    let chars: Vec<char> = text.chars().filter(|ch| !is_invisible(*ch)).collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch.is_whitespace() {
+            let mut j = i;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let has_newline = chars[i..j].iter().any(|c| matches!(c, '\n' | '\r'));
+            let prev = out.chars().next_back();
+            let next = chars.get(j).copied();
+            // 一侧是汉字就去掉空白；纯英文/数字之间的空格保留，避免把英文词粘在一起。
+            let touching_han = next.is_some_and(is_han) || prev.is_some_and(is_han);
+            if touching_han {
+                // 不写入任何字符。
+            } else if has_newline {
+                push_punct(&mut out, '，');
+            } else {
+                out.push(' ');
+            }
+            i = j;
+            continue;
+        }
+        if matches!(ch, '，' | '。' | '、' | '；' | '：') {
+            push_punct(&mut out, ch);
+        } else {
+            out.push(ch);
+        }
+        i += 1;
+    }
+    out.trim().to_string()
+}
+
+/// 连续标点只留一个，空白替换后容易产生「，，」。
+fn push_punct(out: &mut String, ch: char) {
+    if out.chars().next_back() == Some(ch) {
+        return;
+    }
+    if out.ends_with('，') && matches!(ch, '，' | '、') {
+        return;
+    }
+    out.push(ch);
+}
+
+fn is_han(ch: char) -> bool {
+    matches!(ch, '\u{4E00}'..='\u{9FFF}' | '\u{3400}'..='\u{4DBF}')
+}
+
+/// 零宽字符和软连字符会让合成结果出现莫名停顿，直接丢掉。
+fn is_invisible(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_for_tts;
+
+    #[test]
+    fn joins_number_and_unit() {
+        assert_eq!(normalize_for_tts("一本线是 527 分。"), "一本线是527分。");
+        assert_eq!(normalize_for_tts("加25分"), "加25分");
+        assert_eq!(normalize_for_tts("25\u{3000}分"), "25分");
+    }
+
+    #[test]
+    fn turns_newlines_into_pauses_but_not_inside_units() {
+        assert_eq!(normalize_for_tts("录取线是 525\n分左右。"), "录取线是525分左右。");
+        assert_eq!(normalize_for_tts("第一点。\n第二点。"), "第一点。第二点。");
+    }
+
+    #[test]
+    fn keeps_spaces_between_latin_words() {
+        assert_eq!(normalize_for_tts("用 iPhone 15 Pro 拍照"), "用iPhone 15 Pro拍照");
+    }
+
+    #[test]
+    fn collapses_repeated_punctuation() {
+        assert_eq!(normalize_for_tts("你好，，世界"), "你好，世界");
     }
 }

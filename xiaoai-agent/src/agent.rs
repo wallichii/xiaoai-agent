@@ -518,7 +518,15 @@ fn first_sentence(buf: &str) -> Option<String> {
     while let Some((idx, ch)) = chars.next() {
         char_count += 1;
         let is_end = match ch {
-            '。' | '！' | '？' | '；' | '!' | '?' | ';' | '\n' => true,
+            '。' | '！' | '？' | '；' | '!' | '?' | ';' => true,
+            // 换行后面可能紧跟单位（「525\n分」），切在这里会把数字和单位拆成两段播报。
+            '\n' => {
+                let prev_is_digit = buf[..idx]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|prev| prev.is_ascii_digit());
+                !prev_is_digit
+            }
             '.' => {
                 let prev_is_digit = buf[..idx]
                     .chars()
@@ -590,6 +598,13 @@ mod tests {
             first_sentence("可以访问 example.com. 然后"),
             Some("可以访问 example.com.".to_string())
         );
+    }
+
+    #[test]
+    fn first_sentence_does_not_split_number_from_unit_at_newline() {
+        // 换行出现在数字和单位之间时不在换行处切，等到真正的句末再切。
+        assert_eq!(first_sentence("录取线是 525\n分左右。"), Some("录取线是 525\n分左右。".to_string()));
+        assert_eq!(first_sentence("录取线是 525\n分左右"), None);
     }
 
     #[test]
