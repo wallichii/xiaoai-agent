@@ -3674,6 +3674,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "clap",
+ "ed25519-dalek",
  "futures",
  "jsonwebtoken",
  "md5",

@@ -224,6 +224,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/models", post(models::list_models))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/config/import", post(import_config))
+        .route("/api/config/clone", post(clone_config))
         .route("/api/deploy", post(redeploy))
         .route("/api/alarms", get(list_alarms).post(create_alarm))
         .route("/api/alarms/action", post(alarm_action))
@@ -512,6 +513,7 @@ async fn get_firmware(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "current": firmware.info(),
         "previous": firmware.previous_info(),
+        "signed": firmware.current_sig().is_some(),
         "image_path": settings.image_path,
         "host": settings.host,
         "dir": firmware.dir().display().to_string(),
@@ -573,9 +575,52 @@ async fn upload_firmware(
         ),
     );
 
+    // 用 NAS 卷里的私钥对镜像签名，签名与公钥稍后随镜像一起推给音箱，
+    // 启动脚本会用旧二进制对新镜像验签。
+    let (sig_b64, pub_b64) = match firmware.sign(&bytes) {
+        Ok(pair) => pair,
+        Err(err) => {
+            push_step(&mut steps, "固件签名", false, format!("{err:#}"));
+            return Ok(Json(json!({
+                "ok": false,
+                "defined": false,
+                "steps": steps,
+                "info": firmware.info(),
+            })));
+        }
+    };
+    if let Err(err) = firmware.write_current_sig(&sig_b64) {
+        push_step(&mut steps, "固件签名", false, format!("{err:#}"));
+        return Ok(Json(json!({
+            "ok": false,
+            "defined": false,
+            "steps": steps,
+            "info": firmware.info(),
+        })));
+    }
+    push_step(
+        &mut steps,
+        "固件签名",
+        true,
+        format!("Ed25519 公钥 {}", short_pubkey(&pub_b64)),
+    );
+
     let speaker = current_speaker(&state).await;
     if speaker.host.trim().is_empty() {
         push_step(&mut steps, "推送设备", false, "未配置音箱地址，请先到『设备连接』填写");
+        return Ok(Json(json!({
+            "ok": false,
+            "defined": false,
+            "steps": steps,
+            "info": firmware.info(),
+        })));
+    }
+
+    // 推送前对设备做预检：连通、架构、/data 空间是否放得下这版镜像。
+    let checks = speaker.preflight(bytes.len() as u64).await;
+    push_checks(&mut steps, &checks);
+    if !checks.first().map(|check| check.ok).unwrap_or(false) {
+        push_step(&mut steps, "部署预检", false, "音箱不可达，已中止固件推送");
         return Ok(Json(json!({
             "ok": false,
             "defined": false,
@@ -601,6 +646,34 @@ async fn upload_firmware(
         true,
         format!("已写入 {}", speaker.image_path),
     );
+
+    // 推送签名与公钥到镜像同目录，启动脚本据此验签新镜像。
+    let (sig_path, pub_path) = signature_paths(&speaker.image_path);
+    let push_sig = async {
+        speaker.write_bytes(&sig_path, sig_b64.trim().as_bytes()).await?;
+        speaker.write_bytes(&pub_path, pub_b64.trim().as_bytes()).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    match &push_sig {
+        Ok(()) => push_step(
+            &mut steps,
+            "推送签名",
+            true,
+            format!("{sig_path} + {pub_path}"),
+        ),
+        Err(err) => push_step(&mut steps, "推送签名", false, format!("{err:#}")),
+    }
+    if push_sig.is_err() {
+        let rolled_back = rollback_firmware(&firmware, &speaker, &mut steps).await;
+        return Ok(Json(json!({
+            "ok": false,
+            "defined": false,
+            "rolled_back": rolled_back,
+            "steps": steps,
+            "info": firmware.info(),
+        })));
+    }
 
     let restart = speaker.restart_agent().await;
     let (restart_ok, restart_detail) = match &restart {
@@ -665,6 +738,11 @@ async fn rollback_firmware(
         push_step(steps, "自动回滚", false, format!("回滚推送失败: {err:#}"));
         return false;
     }
+    // 上一版镜像配套的签名也一并回推，避免启动脚本用新 .sig 验旧镜像而失败。
+    if let Some(prev_sig) = firmware.previous_sig() {
+        let (sig_path, _) = signature_paths(&speaker.image_path);
+        let _ = speaker.write_bytes(&sig_path, prev_sig.trim().as_bytes()).await;
+    }
     let restored = speaker.restart_agent().await;
     let ok = restored.as_ref().map(|out| out.code == 0).unwrap_or(false);
     if ok {
@@ -686,6 +764,25 @@ async fn rollback_firmware(
         },
     );
     ok
+}
+
+/// 从镜像路径推出签名与公钥路径，二者与镜像同目录（即 /data/open-xiaoai）。
+fn signature_paths(image_path: &str) -> (String, String) {
+    let path = image_path.trim();
+    let dir = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("/data/open-xiaoai");
+    (
+        format!("{dir}/xiaoai-agent.sig"),
+        format!("{dir}/release.pub"),
+    )
+}
+
+/// 公钥展示用短指纹，避免把完整 base64 塞进部署步骤。
+fn short_pubkey(pub_b64: &str) -> String {
+    let trimmed = pub_b64.trim();
+    if trimmed.len() <= 12 {
+        return trimmed.to_string();
+    }
+    format!("{}…{}", &trimmed[..6], &trimmed[trimmed.len() - 6..])
 }
 
 fn sanitize_file_name(raw: &str) -> String {
@@ -879,6 +976,56 @@ async fn import_config(State(state): State<AppState>) -> ApiResult {
     })))
 }
 
+/// 从另一台已配置好的音箱克隆 agent.yaml，写入当前音箱的 NAS 主副本。
+/// 只落 NAS，不立即推送；用户随后点部署即可应用到当前设备。
+async fn clone_config(State(state): State<AppState>, Json(body): Json<Value>) -> ApiResult {
+    let _guard = state.deploy_lock.lock().await;
+    let active = state.registry.active().unwrap_or_else(SpeakerSettings::blank);
+    let from = body.get("from").and_then(Value::as_str).unwrap_or("").trim();
+    if from.is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "请选择要克隆的音箱"));
+    }
+    if from == active.id {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "不能从当前音箱自身克隆"));
+    }
+    let snapshot = state.registry.snapshot();
+    let source = snapshot
+        .items
+        .iter()
+        .find(|item| item.id == from)
+        .cloned()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "没有这台音箱"))?;
+    let speaker = source.to_speaker();
+    if speaker.host.trim().is_empty() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "源音箱未配置地址"));
+    }
+    let text = speaker.fetch_config().await.map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("从 {} 读取配置失败: {err:#}", source.name),
+        )
+    })?;
+    ensure_yaml_mapping(&text).map_err(|err| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            format!("{} 上的配置无法使用: {err}", source.name),
+        )
+    })?;
+    let store = store_for(&state, &active.id);
+    store.save(&text).map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("写入 NAS 副本失败: {err:#}"),
+        )
+    })?;
+    Ok(Json(json!({
+        "ok": true,
+        "from": source.name,
+        "path": store.path().display().to_string(),
+        "backups": store.backup_count(),
+    })))
+}
+
 /// 音箱配置作为主副本的前置条件：必须是 YAML 映射，避免把空文件或半截内容固化下来。
 fn ensure_yaml_mapping(text: &str) -> Result<(), String> {
     match serde_yaml::from_str::<Yaml>(text) {
@@ -909,6 +1056,13 @@ async fn import_from_speaker(store: &ConfigStore, speaker: &Speaker) {
 
 fn push_step(steps: &mut Vec<Value>, name: &str, ok: bool, detail: impl Into<String>) {
     steps.push(json!({ "name": name, "ok": ok, "detail": detail.into() }));
+}
+
+/// 把预检/健康检查的检查项批量转成部署步骤。
+fn push_checks(steps: &mut Vec<Value>, checks: &[speaker::Check]) {
+    for check in checks {
+        push_step(steps, &check.name, check.ok, check.detail.clone());
+    }
 }
 
 async fn put_config(
@@ -1047,6 +1201,14 @@ async fn deploy(
         push_step(steps, "推送设备", false, "未配置音箱地址");
         return outcome;
     }
+    // 部署预检：SSH 不可达直接中止；其余告警照常部署（设备配置坏掉时正是修复时机）。
+    let checks = speaker.preflight(0).await;
+    push_checks(steps, &checks);
+    let reachable = checks.first().map(|check| check.ok).unwrap_or(false);
+    if !reachable {
+        push_step(steps, "部署预检", false, "音箱不可达，已中止部署");
+        return outcome;
+    }
     backup_device_config(store, speaker, steps).await;
     if let Err(err) = speaker.push_config(new_yaml).await {
         push_step(steps, "推送设备", false, format!("{err:#}"));
@@ -1092,6 +1254,9 @@ async fn deploy(
         outcome.rolled_back = true;
         return outcome;
     }
+    // 进程已起来，再做一轮健康检查：原生前端、语音 socket、TTS 与日志心跳。
+    let health = speaker.health_check().await;
+    push_checks(steps, &health);
     outcome.ok = true;
     outcome
 }

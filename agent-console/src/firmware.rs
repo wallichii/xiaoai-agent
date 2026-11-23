@@ -1,9 +1,14 @@
 //! 固件镜像（xiaoai-agent.gz）在 NAS 上的暂存：保留当前版与上一版用于回滚。
+//! 同时负责 Ed25519 固件签名：私钥只存在 NAS 卷（已 gitignore），签完推 .sig 与
+//! release.pub 到音箱，音箱启动脚本用旧二进制验签新镜像。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use ed25519_dalek::{Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -41,6 +46,54 @@ impl FirmwareStore {
         self.dir.join("previous.json")
     }
 
+    fn signing_key_file(&self) -> PathBuf {
+        self.dir.join("agent-signing-key.bin")
+    }
+
+    /// 加载或首次生成 Ed25519 私钥（原始 32 字节），返回签名公钥 base64。
+    /// 私钥文件落在 NAS 卷（/data 已 gitignore），权限 600，绝不入 git。
+    fn signing_key(&self) -> anyhow::Result<SigningKey> {
+        let path = self.signing_key_file();
+        if let Ok(raw) = fs::read(&path) {
+            if let Ok(arr) = <[u8; 32]>::try_from(raw.as_slice()) {
+                return Ok(SigningKey::from_bytes(&arr));
+            }
+            anyhow::bail!("签名私钥 {} 损坏（应为 32 字节）", path.display());
+        }
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("创建目录 {} 失败", self.dir.display()))?;
+        let seed = random_seed().context("读取随机源生成签名密钥失败")?;
+        let key = SigningKey::from_bytes(&seed);
+        fs::write(&path, key.to_bytes()).context("写入签名私钥失败")?;
+        restrict_permissions(&path);
+        tracing::info!(path = %path.display(), "生成新的固件签名密钥");
+        Ok(key)
+    }
+
+    /// 用固件私钥对镜像原始字节签名，返回 (签名 base64, 公钥 base64)。
+    pub fn sign(&self, bytes: &[u8]) -> anyhow::Result<(String, String)> {
+        let key = self.signing_key()?;
+        let signature = key.sign(bytes);
+        Ok((
+            BASE64.encode(signature.to_bytes()),
+            BASE64.encode(key.verifying_key().to_bytes()),
+        ))
+    }
+
+    /// 保存当前版镜像对应的签名，供回滚时一并使用。
+    pub fn write_current_sig(&self, sig_b64: &str) -> anyhow::Result<()> {
+        fs::write(self.current_sig_file(), sig_b64.trim()).context("写入当前版签名失败")?;
+        Ok(())
+    }
+
+    pub fn current_sig(&self) -> Option<String> {
+        fs::read_to_string(self.current_sig_file()).ok()
+    }
+
+    fn current_sig_file(&self) -> PathBuf {
+        self.dir.join("current.sig")
+    }
+
     /// NAS 上当前保存的固件信息。
     pub fn info(&self) -> Option<FirmwareInfo> {
         read_info(&self.current_info_file())
@@ -59,6 +112,11 @@ impl FirmwareStore {
             fs::rename(self.current_file(), self.previous_file()).context("转存上一版固件失败")?;
             let _ = fs::remove_file(self.previous_info_file());
             let _ = fs::rename(self.current_info_file(), self.previous_info_file());
+            // 同步转存签名，回滚时上一版镜像仍需匹配的 .sig。
+            let _ = fs::remove_file(self.previous_sig_file());
+            if self.current_sig_file().exists() {
+                let _ = fs::rename(self.current_sig_file(), self.previous_sig_file());
+            }
         }
         fs::write(self.current_file(), bytes).context("写入固件失败")?;
         let info = FirmwareInfo {
@@ -84,7 +142,19 @@ impl FirmwareStore {
         fs::rename(self.previous_file(), self.current_file()).context("恢复上一版固件失败")?;
         let _ = fs::remove_file(self.current_info_file());
         let _ = fs::rename(self.previous_info_file(), self.current_info_file());
+        let _ = fs::remove_file(self.current_sig_file());
+        if self.previous_sig_file().exists() {
+            let _ = fs::rename(self.previous_sig_file(), self.current_sig_file());
+        }
         Ok(())
+    }
+
+    fn previous_sig_file(&self) -> PathBuf {
+        self.dir.join("previous.sig")
+    }
+
+    pub fn previous_sig(&self) -> Option<String> {
+        fs::read_to_string(self.previous_sig_file()).ok()
     }
 
     pub fn previous_bytes(&self) -> Option<Vec<u8>> {
@@ -104,6 +174,25 @@ fn read_info(path: &Path) -> Option<FirmwareInfo> {
 
 fn read_bytes(path: &Path) -> Option<Vec<u8>> {
     fs::read(path).ok()
+}
+
+/// 从 /dev/urandom 取 32 字节种子。容器内可用，避免引入额外 RNG 依赖。
+fn random_seed() -> anyhow::Result<[u8; 32]> {
+    use std::io::Read;
+    let mut buf = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut buf))
+        .context("读取 /dev/urandom 失败")?;
+    Ok(buf)
+}
+
+/// 私钥文件仅属主可读写。
+fn restrict_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
 }
 
 /// 固件版本号：优先取文件名里的 `x.y[.z]`，否则取非通用文件名，最后退回内容指纹。
@@ -217,6 +306,26 @@ mod tests {
         assert_eq!(read_bytes(&store.current_file()).unwrap(), second);
         assert_eq!(store.previous_bytes().unwrap(), first);
         assert_eq!(store.previous_info().unwrap().name, "a.gz");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sign_roundtrips_and_persists_key() {
+        use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+        let dir = std::env::temp_dir().join(format!("xc-sign-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = FirmwareStore::new(dir.clone());
+        let image = vec![0x1f, 0x8b, 0x08, 0x00, 0xaa];
+        let (sig_b64, pub_b64) = store.sign(&image).unwrap();
+        let pub_raw = BASE64.decode(&pub_b64).unwrap();
+        let vk = VerifyingKey::from_bytes(&<[u8; 32]>::try_from(pub_raw.as_slice()).unwrap()).unwrap();
+        let sig = Signature::from_bytes(
+            &<[u8; 64]>::try_from(BASE64.decode(&sig_b64).unwrap().as_slice()).unwrap(),
+        );
+        assert!(vk.verify(&image, &sig).is_ok());
+        // 同一 store 二次签名使用已落盘的私钥，公钥保持一致。
+        let (_, pub2) = store.sign(b"other").unwrap();
+        assert_eq!(pub_b64, pub2);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -284,14 +284,22 @@ const VIEWS = [
   {
     id: 'advanced',
     title: '高级',
-    note: '运行时参数可以改；device / capture 属于固件绑定值，只读展示。',
+    note: '运行时与本地采集调参可直接修改；device 属于固件绑定值，只读展示。采集阈值越高越不易误触发，静音判定越短断句越快。',
     cards: [{
       title: '运行时',
       fields: [
         { p: 'runtime.speech_socket', l: '语音 socket 路径', t: 'text' },
         { p: 'runtime.session_idle_timeout_s', l: '会话空闲重置（秒）', t: 'num' },
       ],
-    }, { title: 'device / capture（只读）', custom: 'readonly' }],
+    }, {
+      title: '本地采集调参',
+      hint: '唤醒盲窗屏蔽应答音回灌；VAD 阈值/静音判定控制断句',
+      fields: [
+        { p: 'capture.wake_guard_ms', l: '唤醒盲窗（毫秒）', t: 'num', hint: '唤醒后丢弃的音频时长，屏蔽原生应答音回灌' },
+        { p: 'capture.threshold', l: 'VAD 能量阈值', t: 'num', hint: '本地断句判定，越大越不易误触发' },
+        { p: 'capture.silence_ms', l: '静音判定（毫秒）', t: 'num', hint: '连续静音多久判定说完，越短响应越快' },
+      ],
+    }, { title: 'device（只读）', custom: 'readonly' }],
   },
 ];
 
@@ -553,7 +561,7 @@ function mcpEditorHtml() {
 }
 
 function readonlyHtml() {
-  const shown = { device: getPath(state.values, 'device'), capture: getPath(state.values, 'capture') };
+  const shown = { device: getPath(state.values, 'device') };
   return `<div class="preview"><pre>${esc(JSON.stringify(shown, null, 2))}</pre></div>`;
 }
 
@@ -721,6 +729,8 @@ function renderDeploy(view) {
         <button type="button" class="primary" id="redeployBtn">重新推送并重启</button>
         <button type="button" class="ghost" id="importBtn">从音箱导入配置</button>
         <button type="button" class="ghost" id="reloadConfigBtn">丢弃本地修改并重新读取</button>
+        <select id="cloneSource" style="display:none"></select>
+        <button type="button" class="ghost" id="cloneBtn">从其他音箱克隆配置</button>
       </div>
     </div>
     <div class="card"><h3>最近一次部署结果</h3>
@@ -731,6 +741,51 @@ function renderDeploy(view) {
   $('redeployBtn').addEventListener('click', redeploy);
   $('importBtn').addEventListener('click', importConfig);
   $('reloadConfigBtn').addEventListener('click', () => loadConfig(true, true));
+  $('cloneBtn').addEventListener('click', cloneConfig);
+  populateCloneSources();
+}
+
+// 克隆来源只能选“其他音箱”：当前音箱已经在 NAS 上了。
+async function populateCloneSources() {
+  const select = $('cloneSource');
+  const button = $('cloneBtn');
+  if (!select || !button) return;
+  try {
+    const data = await api('/api/speakers');
+    const others = (data.items || []).filter(item => item.id !== data.active);
+    if (!others.length) {
+      button.disabled = true;
+      button.title = '还没有其他音箱可克隆';
+      return;
+    }
+    select.style.display = '';
+    select.innerHTML = others
+      .map(item => `<option value="${esc(item.id)}">${esc(item.name || item.host)}</option>`)
+      .join('');
+  } catch (error) {
+    button.disabled = true;
+    button.title = error.message;
+  }
+}
+
+async function cloneConfig() {
+  const select = $('cloneSource');
+  const button = $('cloneBtn');
+  const from = select && select.value;
+  if (!from) { toast('请选择要克隆的音箱', 'bad'); return; }
+  button.disabled = true;
+  try {
+    const result = await api('/api/config/clone', {
+      method: 'POST',
+      body: JSON.stringify({ from }),
+    });
+    toast(`已从 ${result.from} 克隆配置，点击部署即可应用`, 'good');
+    await loadConfig(true, true);
+  } catch (error) {
+    toast(error.message, 'bad');
+  } finally {
+    button.disabled = false;
+  }
 }
 
 async function renderConn(view) {

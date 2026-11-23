@@ -9,6 +9,10 @@ AGENT_HOME=${XIAOAI_AGENT_HOME:-/data/open-xiaoai}
 RUNTIME_DIR=${XIAOAI_RUNTIME_DIR:-/tmp/xiaoai-agent}
 AGENT_BIN=${XIAOAI_AGENT_BIN:-$RUNTIME_DIR/xiaoai-agent}
 AGENT_IMAGE=${XIAOAI_AGENT_IMAGE:-$AGENT_HOME/xiaoai-agent.gz}
+# 固件签名：mirror 旁边的 .sig 与 release.pub。没有 .sig 时跳过验签（兼容首次部署），
+# 有 .sig 却验签失败则保留旧二进制、不展开新镜像。
+AGENT_SIG=${XIAOAI_AGENT_SIG:-$AGENT_HOME/xiaoai-agent.sig}
+AGENT_PUB=${XIAOAI_AGENT_PUB:-$AGENT_HOME/release.pub}
 AGENT_CONFIG=${XIAOAI_AGENT_CONFIG:-$AGENT_HOME/agent.yaml}
 AGENT_LOG=${XIAOAI_AGENT_LOG:-$RUNTIME_DIR/xiaoai-agent.log}
 PID_FILE=$RUNTIME_DIR/xiaoai-agent.pid
@@ -478,6 +482,22 @@ expand_agent_image() {
     [ -f "$AGENT_IMAGE" ] || return 0
     if [ -x "$AGENT_BIN" ] && [ "$AGENT_BIN" -nt "$AGENT_IMAGE" ]; then
         return 0
+    fi
+    # 有签名就先用现役二进制验签。验签失败时若已有可运行的旧二进制，则保留旧版、
+    # 跳过展开继续运行（fail-closed：绝不运行未受信的新镜像）；没有旧二进制可退
+    # 才视为致命错误。没有 .sig（首次部署）时跳过验签，保持向后兼容。
+    if [ -f "$AGENT_SIG" ] && [ -x "$AGENT_BIN" ]; then
+        if [ ! -f "$AGENT_PUB" ]; then
+            fail "firmware signature exists but ${AGENT_PUB} is missing; keeping the existing binary"
+            return 0
+        fi
+        if ! "$AGENT_BIN" verify-image --image "$AGENT_IMAGE" --sig "$AGENT_SIG" --pub "$AGENT_PUB"; then
+            fail "firmware signature verification failed for $(basename "$AGENT_IMAGE"); keeping the existing binary"
+            return 0
+        fi
+        log "firmware signature verified"
+    elif [ -f "$AGENT_SIG" ]; then
+        log "signature present but no local verifier yet; skipping verification on first install"
     fi
     log "expanding $(basename "$AGENT_IMAGE") to $AGENT_BIN"
     mkdir -p "$(dirname "$AGENT_BIN")"

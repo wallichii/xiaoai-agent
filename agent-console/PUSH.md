@@ -1,7 +1,7 @@
 # xiaoai-console 镜像构建与推送记录
 
 发布目标：`cheesetree123/xiaoai-console`，标签 = `latest` + 递增版本号
-（当前 0.1.11）。版本号与 `Cargo.toml` 的 `version` 独立维护，
+（当前 0.1.12）。版本号与 `Cargo.toml` 的 `version` 独立维护，
 以 Docker Hub 上已有最大号 +1 为准。
 
 ## 1. 构建二进制（必须宿主机交叉编译，容器内 Rust 会走 Rosetta，慢且不稳）

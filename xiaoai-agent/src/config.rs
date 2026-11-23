@@ -42,6 +42,7 @@ impl AppConfig {
         config.asr.open_ai.base_url = openai_base_url(&config.asr.open_ai.base_url);
         config.asr.openai_realtime.base_url =
             openai_realtime_base_url(&config.asr.openai_realtime.base_url);
+        config.llm.normalize_fallback_urls()?;
         Ok(config)
     }
 
@@ -64,6 +65,20 @@ impl AppConfig {
             };
             if let Ok(secret) = std::env::var(name) {
                 *value = secret;
+            }
+        }
+        // 备援端点的 api_key 同样支持 ${VAR}，否则它只能落到主配置的继承值。
+        for fb in &mut self.llm.fallbacks {
+            let Some(name) = fb
+                .api_key
+                .strip_prefix("${")
+                .and_then(|inner| inner.strip_suffix('}'))
+                .map(|s| s.to_string())
+            else {
+                continue;
+            };
+            if let Ok(secret) = std::env::var(name) {
+                fb.api_key = secret;
             }
         }
     }
@@ -371,6 +386,9 @@ pub struct LlmConfig {
     pub temperature: f64,
     pub thinking: LlmThinkingConfig,
     pub enable_search: bool,
+    /// 备援链：主用端点在本轮尚未开播首句、也没拿到任何文本时出错，就按顺序切到这里重试。
+    /// 每项的空字段继承主配置对应值，只有 base_url/model/api_key 这类真正换供应商时才必填。
+    pub fallbacks: Vec<LlmFallback>,
 }
 
 impl Default for LlmConfig {
@@ -386,8 +404,26 @@ impl Default for LlmConfig {
             temperature: 0.5,
             thinking: LlmThinkingConfig::default(),
             enable_search: false,
+            fallbacks: Vec::new(),
         }
     }
+}
+
+/// 单个备援端点的可覆盖字段。留空/None 一律回落到主配置，
+/// 因此一个只写 `model` 的备援项就是「同供应商换一个模型」。
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct LlmFallback {
+    pub provider: String,
+    pub protocol: Option<LlmProtocol>,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub max_tokens: Option<u64>,
+    pub temperature: Option<f64>,
+    pub timeout_s: Option<f64>,
+    pub thinking: Option<LlmThinkingConfig>,
+    pub enable_search: Option<bool>,
 }
 
 /// 国内主要厂商的接入点预设。这些厂商的 Chat Completions 都是 OpenAI 兼容协议，
@@ -519,6 +555,105 @@ impl LlmConfig {
         self.base_url = url.to_string();
         Ok(true)
     }
+
+    /// 解析备援项的 base_url：provider 命中预设时不补 /v1，其余按各家版本段归一化。
+    /// 逻辑与主配置的 apply_provider 对齐，只是每项可能用不同协议、不同供应商。
+    fn normalize_fallback_urls(&mut self) -> anyhow::Result<()> {
+        let main_protocol = self.protocol.clone();
+        let default_url = LlmConfig::default().base_url;
+        for fb in &mut self.fallbacks {
+            let protocol = fb.protocol.clone().unwrap_or_else(|| main_protocol.clone());
+            let name = fb.provider.trim().to_ascii_lowercase();
+            let explicit = !fb.base_url.trim().is_empty() && fb.base_url != default_url;
+            if !name.is_empty() && !explicit {
+                let preset = llm_preset(&name).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "unknown llm.fallbacks[].provider {name}, expected one of: \
+                         dashscope, deepseek, moonshot, zhipu, ark, hunyuan, qianfan, minimax"
+                    )
+                })?;
+                fb.base_url = if protocol == LlmProtocol::Anthropic {
+                    preset.anthropic_url.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "llm.fallbacks provider {name} has no Anthropic endpoint, \
+                             set base_url explicitly"
+                        )
+                    })?
+                } else {
+                    preset.openai_url
+                }
+                .to_string();
+                continue;
+            }
+            if protocol == LlmProtocol::OpenAiChat && !fb.base_url.trim().is_empty() {
+                fb.base_url = openai_base_url(&fb.base_url);
+            }
+        }
+        Ok(())
+    }
+
+    /// 主配置对应的运行时端点。
+    pub fn primary_endpoint(&self) -> LlmEndpoint {
+        LlmEndpoint {
+            protocol: self.protocol.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            model: self.model.clone(),
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+            timeout_s: self.timeout_s,
+            thinking: self.thinking.clone(),
+            enable_search: self.enable_search,
+        }
+    }
+
+    /// 备援端点列表，每项的空字段继承主配置。
+    pub fn fallback_endpoints(&self) -> Vec<LlmEndpoint> {
+        self.fallbacks
+            .iter()
+            .map(|fb| LlmEndpoint {
+                protocol: fb.protocol.clone().unwrap_or_else(|| self.protocol.clone()),
+                base_url: if fb.base_url.trim().is_empty() {
+                    self.base_url.clone()
+                } else {
+                    fb.base_url.clone()
+                },
+                api_key: if fb.api_key.trim().is_empty() {
+                    self.api_key.clone()
+                } else {
+                    fb.api_key.clone()
+                },
+                model: if fb.model.trim().is_empty() {
+                    self.model.clone()
+                } else {
+                    fb.model.clone()
+                },
+                max_tokens: fb.max_tokens.unwrap_or(self.max_tokens),
+                temperature: fb.temperature.unwrap_or(self.temperature),
+                timeout_s: fb.timeout_s.unwrap_or(self.timeout_s),
+                thinking: fb
+                    .thinking
+                    .clone()
+                    .unwrap_or_else(|| self.thinking.clone()),
+                enable_search: fb.enable_search.unwrap_or(self.enable_search),
+            })
+            .collect()
+    }
+}
+
+/// 一次 LLM 请求所需的全部参数：主用端点和每个备援端点都解析成这个结构，
+/// agent.rs 只认它，不再直接读 LlmConfig 的散字段。
+#[derive(Debug, Clone)]
+pub struct LlmEndpoint {
+    pub protocol: LlmProtocol,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub max_tokens: u64,
+    pub temperature: f64,
+    pub timeout_s: f64,
+    pub thinking: LlmThinkingConfig,
+    pub enable_search: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Default, Eq, PartialEq)]
@@ -985,7 +1120,7 @@ fn resolve_optional_path(root: &Path, path: &mut Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::{
-        openai_base_url, AppConfig, AsrConfig, AsrProvider, LlmConfig, LlmProtocol,
+        openai_base_url, AppConfig, AsrConfig, AsrProvider, LlmConfig, LlmFallback, LlmProtocol,
         LlmThinkingMode, McpConfig, WebSearchConfig,
     };
 
@@ -1195,5 +1330,43 @@ mod tests {
         config.api_key = String::new();
         config.enabled = false;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn fallback_inherits_primary_when_fields_empty() {
+        let mut llm = LlmConfig {
+            model: "primary-model".to_string(),
+            api_key: "primary-key".to_string(),
+            base_url: "https://api.primary.com/v1".to_string(),
+            ..Default::default()
+        };
+        llm.fallbacks.push(Default::default());
+        llm.fallbacks.push(LlmFallback {
+            model: "backup-model".to_string(),
+            ..Default::default()
+        });
+        llm.normalize_fallback_urls().unwrap();
+        let eps = llm.fallback_endpoints();
+        assert_eq!(eps[0].model, "primary-model");
+        assert_eq!(eps[0].api_key, "primary-key");
+        assert_eq!(eps[0].base_url, "https://api.primary.com/v1");
+        // 只写 model 的备援继承其余字段。
+        assert_eq!(eps[1].model, "backup-model");
+        assert_eq!(eps[1].api_key, "primary-key");
+    }
+
+    #[test]
+    fn fallback_provider_resolves_preset_url() {
+        let mut llm = LlmConfig::default();
+        llm.fallbacks.push(LlmFallback {
+            provider: "dashscope".to_string(),
+            model: "qwen-max".to_string(),
+            ..Default::default()
+        });
+        llm.normalize_fallback_urls().unwrap();
+        let ep = &llm.fallback_endpoints()[0];
+        // 预设地址原样采用（不再叠加 openai_base_url 归一化）。
+        assert_eq!(ep.base_url, "https://dashscope.aliyuncs.com/compatible-mode/v1");
+        assert_eq!(ep.model, "qwen-max");
     }
 }

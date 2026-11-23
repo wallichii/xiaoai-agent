@@ -22,7 +22,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use clap::Parser;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use clap::{Parser, Subcommand};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use tokio::sync::mpsc;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -51,6 +54,51 @@ const LLM_SERVICE_ERROR_PROMPT: &str = "抱歉，大模型服务遇到问题，�
 struct Cli {
     #[arg(short, long, default_value = "/data/open-xiaoai/agent.yaml")]
     config: PathBuf,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// 校验固件镜像的 Ed25519 签名（公钥与签名均为 base64 文本），不启动 agent。
+    VerifyImage {
+        #[arg(long)]
+        image: PathBuf,
+        #[arg(long)]
+        sig: PathBuf,
+        #[arg(long = "pub")]
+        pub_key: PathBuf,
+    },
+}
+
+/// 用 release.pub 校验 xiaoai-agent.gz 的 .sig。验签对象是镜像原始字节，
+/// 与 console 端签名保持一致（Ed25519 内部自带哈希，无需额外摘要）。
+/// 成功返回 Ok，失败返回 Err 由调用方决定保留旧二进制。
+fn verify_image(image: &std::path::Path, sig: &std::path::Path, pub_key: &std::path::Path) -> anyhow::Result<()> {
+    let image_bytes = std::fs::read(image)
+        .with_context(|| format!("failed to read image {}", image.display()))?;
+    let sig_text = std::fs::read_to_string(sig)
+        .with_context(|| format!("failed to read signature {}", sig.display()))?;
+    let pub_text = std::fs::read_to_string(pub_key)
+        .with_context(|| format!("failed to read public key {}", pub_key.display()))?;
+
+    let sig_raw = BASE64.decode(sig_text.trim())
+        .context("signature is not valid base64")?;
+    let pub_raw = BASE64.decode(pub_text.trim())
+        .context("public key is not valid base64")?;
+
+    let pub_arr = <[u8; 32]>::try_from(pub_raw.as_slice())
+        .map_err(|_| anyhow::anyhow!("public key must be 32 bytes"))?;
+    let verifying = VerifyingKey::from_bytes(&pub_arr).context("invalid verifying key")?;
+    let sig_arr = <[u8; 64]>::try_from(sig_raw.as_slice())
+        .map_err(|_| anyhow::anyhow!("signature must be 64 bytes"))?;
+    let signature = Signature::from_bytes(&sig_arr);
+
+    verifying
+        .verify(&image_bytes, &signature)
+        .context("firmware signature verification FAILED")?;
+    Ok(())
 }
 
 #[tokio::main]
@@ -63,6 +111,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if let Some(Command::VerifyImage { image, sig, pub_key }) = &cli.command {
+        return verify_image(image, sig, pub_key);
+    }
     tune_vm_for_low_memory();
     let config = Arc::new(
         AppConfig::load(&cli.config)
@@ -713,4 +764,41 @@ async fn cleanup_turn_leds(device: &Device, led: &DeviceConfig) {
 
 fn is_capture_timeout(err: &anyhow::Error) -> bool {
     err.downcast_ref::<CaptureTimeout>().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    fn write_signed(dir: &std::path::Path, image: &[u8]) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        use ed25519_dalek::Signer;
+        std::fs::create_dir_all(dir).unwrap();
+        let image_path = dir.join("agent.gz");
+        let sig_path = dir.join("agent.gz.sig");
+        let pub_path = dir.join("release.pub");
+        std::fs::write(&image_path, image).unwrap();
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let sig = key.sign(image);
+        std::fs::write(&sig_path, BASE64.encode(sig.to_bytes())).unwrap();
+        std::fs::write(&pub_path, BASE64.encode(key.verifying_key().to_bytes())).unwrap();
+        (image_path, sig_path, pub_path)
+    }
+
+    #[test]
+    fn verify_image_accepts_matching_signature() {
+        let dir = std::env::temp_dir().join(format!("xc-verify-ok-{}", std::process::id()));
+        let (image, sig, pub_key) = write_signed(&dir, b"firmware-bytes");
+        assert!(verify_image(&image, &sig, &pub_key).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_image_rejects_tampered_bytes() {
+        let dir = std::env::temp_dir().join(format!("xc-verify-bad-{}", std::process::id()));
+        let (image, sig, pub_key) = write_signed(&dir, b"firmware-bytes");
+        std::fs::write(&image, b"tampered-bytes").unwrap();
+        assert!(verify_image(&image, &sig, &pub_key).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

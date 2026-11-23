@@ -18,6 +18,7 @@ base64 = "0.22"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 chrono-tz = "0.10"
 clap = { version = "4.5", features = ["derive"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 futures = "0.3"
 jsonwebtoken = "9"
 md5 = "0.7"

@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,7 +16,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc::UnboundedSender, Mutex};
 use tracing::{info, warn};
 
-use crate::config::{timeout_duration, AppConfig, LlmProtocol, LlmThinkingMode};
+use crate::config::{timeout_duration, AppConfig, LlmEndpoint, LlmProtocol, LlmThinkingMode};
 use crate::device::Device;
 use crate::mcp::McpConnections;
 use crate::music::MusicService;
@@ -206,19 +207,51 @@ impl AgentRuntime {
 
         let prompt = self.prompt_with_history(message).await;
         let llm_started = Instant::now();
-        let (text, first_sentence_len) = match self.config.llm.protocol {
-            LlmProtocol::OpenAiChat => {
-                self.prompt_openai_streaming(prompt, first_sentence_tx)
-                    .await?
+
+        // 端点链：主用 + 备援（按配置顺序）。只在「本轮还没向播放链路抛出首句」
+        // 且当前端点返回 Err 时才切下一个——一旦首句已经开播，切端点会造成
+        // 重复或半截播报，必须如实把错误冒泡给上层。
+        let mut endpoints = vec![self.config.llm.primary_endpoint()];
+        endpoints.extend(self.config.llm.fallback_endpoints());
+        let emitted = AtomicBool::new(false);
+        let mut outcome: Option<(String, Option<usize>)> = None;
+        for (idx, ep) in endpoints.iter().enumerate() {
+            let last = idx + 1 == endpoints.len();
+            let attempt = match ep.protocol {
+                LlmProtocol::OpenAiChat => {
+                    self.prompt_openai_streaming(
+                        ep,
+                        prompt.clone(),
+                        first_sentence_tx.clone(),
+                        &emitted,
+                    )
+                    .await
+                }
+                LlmProtocol::Anthropic => self
+                    .prompt_anthropic(ep, self.http_blocking.clone(), prompt.clone())
+                    .await
+                    .map(|text| (text, None)),
+            };
+            match attempt {
+                Ok(result) => {
+                    outcome = Some(result);
+                    break;
+                }
+                Err(err) => {
+                    // 首句已开播、或已是最后一个端点：不再切换，如实报错。
+                    if emitted.load(Ordering::SeqCst) || last {
+                        return Err(err);
+                    }
+                    warn!(
+                        model = %ep.model,
+                        base_url = %ep.base_url,
+                        "LLM endpoint failed before first sentence, switching to fallback: {err:#}"
+                    );
+                }
             }
-            LlmProtocol::Anthropic => {
-                drop(first_sentence_tx);
-                let text = self
-                    .prompt_anthropic(self.http_blocking.clone(), prompt)
-                    .await?;
-                (text, None)
-            }
-        };
+        }
+        let (text, first_sentence_len) =
+            outcome.ok_or_else(|| anyhow::anyhow!("no LLM endpoint configured"))?;
         let history_len = self.history.lock().await.len() as u64;
         info!(
             llm_ms = llm_started.elapsed().as_millis() as u64,
@@ -241,10 +274,14 @@ impl AgentRuntime {
     }
 
     /// 同一套 api_key / base_url，只换 http client：流式用无总超时的，阻塞式用带总超时的。
-    fn openai_client(&self, http: reqwest::Client) -> anyhow::Result<openai::CompletionsClient> {
+    fn openai_client(
+        &self,
+        http: reqwest::Client,
+        ep: &LlmEndpoint,
+    ) -> anyhow::Result<openai::CompletionsClient> {
         Ok(openai::Client::builder()
-            .api_key(self.config.llm.api_key.as_str())
-            .base_url(self.config.llm.base_url.as_str())
+            .api_key(ep.api_key.as_str())
+            .base_url(ep.base_url.as_str())
             .http_client(http)
             .build()
             .context("failed to create OpenAI-compatible Rig client")?
@@ -254,25 +291,28 @@ impl AgentRuntime {
     /// 流式版本：边收文本边检测首句边界，命中即通过 first_tx 抛出，
     /// 让 main.rs 能立刻合成+播放第一句，同时继续接收剩余文本。
     /// 工具调用轮次不触发首句（避免把"让我查一下"之类的过渡文本播出去）。
+    /// `emitted` 一旦置位说明首句已交给播放链路，run_turn 的备援循环据此不再切换端点。
     async fn prompt_openai_streaming(
         &self,
+        ep: &LlmEndpoint,
         prompt: String,
         first_tx: Option<UnboundedSender<String>>,
+        emitted: &AtomicBool,
     ) -> anyhow::Result<(String, Option<usize>)> {
-        let client = self.openai_client(self.http.clone())?;
+        let client = self.openai_client(self.http.clone(), ep)?;
 
-        let mut extra = openai_thinking_params(&self.config.llm.thinking.mode);
-        if self.config.llm.enable_search {
+        let mut extra = openai_thinking_params(&ep.thinking.mode);
+        if ep.enable_search {
             if let Some(map) = extra.as_object_mut() {
                 map.insert("enable_search".to_string(), Value::Bool(true));
             }
         }
 
         let agent = client
-            .agent(self.config.llm.model.as_str())
+            .agent(ep.model.as_str())
             .preamble(&agent_preamble(&self.config.agent.timezone))
-            .temperature(self.config.llm.temperature)
-            .max_tokens(self.config.llm.max_tokens)
+            .temperature(ep.temperature)
+            .max_tokens(ep.max_tokens)
             // MCP 设备控制常需要「查询 + 控制」两轮，3 轮会被模型的重试撞满，
             // 撞满后 rig 直接报 MaxTurnsError，用户听到的是「大模型服务遇到问题」。
             .default_max_turns(6)
@@ -297,7 +337,7 @@ impl AgentRuntime {
         // 而不是单请求总时长——长回答只要数据在持续到达就不该被掐断。
         // 只有工具执行期间暂停计时：那段间隔由每个工具各自的 timeout_s 封顶，
         // 在这里强加超时只会把慢搜索误杀成流式故障；工具一返回结果就恢复计时。
-        let chunk_idle = timeout_duration(self.config.llm.timeout_s);
+        let chunk_idle = timeout_duration(ep.timeout_s);
         let mut awaiting_tool_result = false;
 
         loop {
@@ -309,7 +349,7 @@ impl AgentRuntime {
                     Err(_elapsed) => {
                         anyhow::bail!(
                             "LLM stream stalled: no chunk for {:.0}s",
-                            self.config.llm.timeout_s
+                            ep.timeout_s
                         );
                     }
                 }
@@ -330,8 +370,10 @@ impl AgentRuntime {
                         if emitted_first_len.is_none() && !tool_seen_ever {
                             if let Some(tx) = first_tx.as_ref() {
                                 if let Some(first) = first_sentence(&attempt) {
-                                    let _ = tx.send(first.clone());
-                                    emitted_first_len = Some(first.len());
+                                    if tx.send(first.clone()).is_ok() {
+                                        emitted.store(true, Ordering::SeqCst);
+                                        emitted_first_len = Some(first.len());
+                                    }
                                 }
                             }
                         }
@@ -387,11 +429,11 @@ impl AgentRuntime {
             // 所以这里换用带总超时的 client，否则服务端不回包时又会无限挂起。
             warn!("streaming returned empty text, falling back to blocking prompt");
             let fallback_agent = self
-                .openai_client(self.http_blocking.clone())?
-                .agent(self.config.llm.model.as_str())
+                .openai_client(self.http_blocking.clone(), ep)?
+                .agent(ep.model.as_str())
                 .preamble(&agent_preamble(&self.config.agent.timezone))
-                .temperature(self.config.llm.temperature)
-                .max_tokens(self.config.llm.max_tokens)
+                .temperature(ep.temperature)
+                .max_tokens(ep.max_tokens)
                 .default_max_turns(6)
                 .additional_params(extra)
                 .tool_server_handle(self.tool_server.clone())
@@ -405,37 +447,38 @@ impl AgentRuntime {
 
     async fn prompt_anthropic(
         &self,
+        ep: &LlmEndpoint,
         http_client: reqwest::Client,
         prompt: String,
     ) -> anyhow::Result<String> {
-        if self.config.llm.thinking.mode == LlmThinkingMode::Enabled {
+        if ep.thinking.mode == LlmThinkingMode::Enabled {
             anyhow::ensure!(
-                self.config.llm.thinking.budget_tokens < self.config.llm.max_tokens,
+                ep.thinking.budget_tokens < ep.max_tokens,
                 "llm.thinking.budget_tokens ({}) must be lower than llm.max_tokens ({})",
-                self.config.llm.thinking.budget_tokens,
-                self.config.llm.max_tokens
+                ep.thinking.budget_tokens,
+                ep.max_tokens
             );
         }
 
         let client = anthropic::Client::builder()
-            .api_key(self.config.llm.api_key.as_str())
-            .base_url(self.config.llm.base_url.as_str())
+            .api_key(ep.api_key.as_str())
+            .base_url(ep.base_url.as_str())
             .http_client(http_client)
             .anthropic_version("2023-06-01")
             .build()
             .context("failed to create Anthropic-compatible Rig client")?;
 
         let mut builder = client
-            .agent(self.config.llm.model.as_str())
+            .agent(ep.model.as_str())
             .preamble(&agent_preamble(&self.config.agent.timezone))
-            .max_tokens(self.config.llm.max_tokens)
+            .max_tokens(ep.max_tokens)
             .default_max_turns(6)
             .additional_params(anthropic_thinking_params(
-                &self.config.llm.thinking.mode,
-                self.config.llm.thinking.budget_tokens,
+                &ep.thinking.mode,
+                ep.thinking.budget_tokens,
             ));
-        if self.config.llm.thinking.mode != LlmThinkingMode::Enabled {
-            builder = builder.temperature(self.config.llm.temperature);
+        if ep.thinking.mode != LlmThinkingMode::Enabled {
+            builder = builder.temperature(ep.temperature);
         }
         let agent = builder.tool_server_handle(self.tool_server.clone()).build();
 

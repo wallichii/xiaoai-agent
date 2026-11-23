@@ -36,6 +36,23 @@ pub struct Output {
     pub stderr: String,
 }
 
+/// 部署预检/健康检查的单条结果。
+pub struct Check {
+    pub name: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+impl Check {
+    fn new(name: impl Into<String>, ok: bool, detail: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            ok,
+            detail: detail.into(),
+        }
+    }
+}
+
 impl Speaker {
     pub fn new(
         host: String,
@@ -273,6 +290,155 @@ impl Speaker {
         }
         Ok(out.stdout)
     }
+
+    /// 镜像所在目录（部署目录），签名与公钥也放这里。
+    pub fn image_dir(&self) -> String {
+        self.image_path
+            .rsplit_once('/')
+            .map(|(dir, _)| dir)
+            .filter(|dir| !dir.is_empty())
+            .unwrap_or("/data/open-xiaoai")
+            .to_string()
+    }
+
+    /// 部署预检：一次 SSH 往返检查连通、架构、/data 剩余空间与部署目录。
+    /// 首条「SSH 连通」失败说明设备不可达，调用方应中止部署；其余项给出告警。
+    pub async fn preflight(&self, needed_bytes: u64) -> Vec<Check> {
+        let mut checks = Vec::new();
+        if self.host.trim().is_empty() {
+            checks.push(Check::new("SSH 连通", false, "未配置音箱地址"));
+            return checks;
+        }
+        let dir = self.image_dir();
+        let script = format!(
+            "printf '@@ARCH@@'; uname -m; \
+             printf '\\n@@DISK@@'; df -k {} 2>/dev/null | tail -n 1; \
+             printf '\\n@@DIR@@'; [ -d {} ] && echo yes || echo no",
+            sh_quote(&dir),
+            sh_quote(&dir),
+        );
+        let out = match self.run(&script).await {
+            Ok(out) => out,
+            Err(err) => {
+                checks.push(Check::new("SSH 连通", false, format!("{err:#}")));
+                return checks;
+            }
+        };
+        if out.code != 0 && out.stdout.trim().is_empty() {
+            checks.push(Check::new("SSH 连通", false, out.stderr.trim().to_string()));
+            return checks;
+        }
+        checks.push(Check::new(
+            "SSH 连通",
+            true,
+            format!("{}@{}", self.user, self.host),
+        ));
+
+        let sections = parse_sections(&out.stdout);
+        let arch = sections.get("ARCH").cloned().unwrap_or_default();
+        let arch_ok = arch.starts_with("armv7") || arch.starts_with("arm");
+        checks.push(Check::new(
+            "设备架构",
+            arch_ok,
+            if arch.is_empty() {
+                "无法读取 uname -m".to_string()
+            } else {
+                arch
+            },
+        ));
+
+        let disk = sections.get("DISK").cloned().unwrap_or_default();
+        let need_kb = needed_bytes / 1024 + 2048; // 预留约 2MB 余量
+        let detail = match parse_df_avail_kb(&disk) {
+            Some(kb) if kb >= need_kb => Ok(format!("可用 {kb} KB，需要约 {need_kb} KB")),
+            Some(kb) => Err(format!("可用 {kb} KB，不足 {need_kb} KB")),
+            None => Err(format!("无法解析 df 输出: {disk}")),
+        };
+        checks.push(Check::new(
+            "设备空间",
+            detail.is_ok(),
+            detail.unwrap_or_else(|err| err),
+        ));
+
+        let dir_ok = sections
+            .get("DIR")
+            .map(|value| value.trim() == "yes")
+            .unwrap_or(false);
+        checks.push(Check::new(
+            "部署目录",
+            dir_ok,
+            if dir_ok {
+                dir.clone()
+            } else {
+                format!("目录不存在: {dir}")
+            },
+        ));
+        checks
+    }
+
+    /// 部署后健康检查：agent 进程、native mipns-*、语音 socket、TTS ubus 与日志心跳。
+    pub async fn health_check(&self) -> Vec<Check> {
+        let socket = "/tmp/mico_aivs_lab/usock/speech.usock";
+        let script = format!(
+            "printf '@@AGENT@@'; pidof xiaoai-agent >/dev/null 2>&1 && echo running || echo stopped; \
+             printf '\\n@@MIPNS@@'; ps 2>/dev/null | grep -c '[m]ipns'; \
+             printf '\\n@@SOCK@@'; [ -S {} ] && echo yes || echo no; \
+             printf '\\n@@TTS@@'; ubus list 2>/dev/null | grep -qE 'tts|media' && echo yes || echo no; \
+             printf '\\n@@LOG@@'; tail -c 4096 {} 2>/dev/null | grep -q 'xiaoai-agent ready' && echo ready || echo silent",
+            sh_quote(socket),
+            sh_quote(&self.log_path),
+        );
+        let out = match self.run(&script).await {
+            Ok(out) => out,
+            Err(err) => return vec![Check::new("健康检查", false, format!("{err:#}"))],
+        };
+        let sections = parse_sections(&out.stdout);
+
+        let agent = sections.get("AGENT").cloned().unwrap_or_default();
+        let agent_ok = agent.trim() == "running";
+        let mipns = sections
+            .get("MIPNS")
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let sock = sections
+            .get("SOCK")
+            .map(|value| value.trim() == "yes")
+            .unwrap_or(false);
+        let tts = sections
+            .get("TTS")
+            .map(|value| value.trim() == "yes")
+            .unwrap_or(false);
+        let log = sections.get("LOG").cloned().unwrap_or_default();
+        let log_ok = log.trim() == "ready";
+
+        vec![
+            Check::new(
+                "agent 进程",
+                agent_ok,
+                if agent_ok { "运行中" } else { "未运行" },
+            ),
+            Check::new(
+                "原生麦克风前端",
+                mipns > 0,
+                format!("mipns 进程数 {mipns}"),
+            ),
+            Check::new(
+                "语音 socket",
+                sock,
+                if sock { socket } else { "speech.usock 不存在" },
+            ),
+            Check::new("TTS 通路", tts, if tts { "ubus 可用" } else { "ubus 无 tts/media 服务" }),
+            Check::new(
+                "日志心跳",
+                log_ok,
+                if log_ok {
+                    "已出现 ready".to_string()
+                } else {
+                    "最近日志未见 ready".to_string()
+                },
+            ),
+        ]
+    }
 }
 
 /// alarm query 返回 `{"code":0,"info":"{...}"}`，info 是二次序列化的 JSON。
@@ -308,6 +474,26 @@ pub fn sh_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
+/// 解析 `@@KEY@@value` 分段输出，返回 KEY → 首个 value（去首尾空白）。
+fn parse_sections(text: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let tokens: Vec<&str> = text.split("@@").collect();
+    let mut index = 1; // 首个 token 是标记之前的内容
+    while index + 1 < tokens.len() {
+        let key = tokens[index].trim();
+        if !key.is_empty() {
+            map.insert(key.to_string(), tokens[index + 1].trim().to_string());
+        }
+        index += 2;
+    }
+    map
+}
+
+/// `df -k` 末行第 4 列是可用块数（1K 块）。
+fn parse_df_avail_kb(line: &str) -> Option<u64> {
+    line.split_whitespace().nth(3)?.parse::<u64>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +515,21 @@ mod tests {
         let items = parse_query_part(text, "alarm").unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["id"], "x");
+    }
+
+    #[test]
+    fn splits_marker_sections() {
+        let text = "@@ARCH@@armv7l\n@@DISK@@/dev/mtd 13000 5000 8000 40% /data\n@@DIR@@yes";
+        let map = parse_sections(text);
+        assert_eq!(map["ARCH"], "armv7l");
+        assert_eq!(map["DIR"], "yes");
+        assert!(map["DISK"].contains("/data"));
+    }
+
+    #[test]
+    fn parses_df_avail_column() {
+        let line = "/dev/mtd 13000 5000 8000 40% /data";
+        assert_eq!(parse_df_avail_kb(line), Some(8000));
+        assert_eq!(parse_df_avail_kb("garbage"), None);
     }
 }

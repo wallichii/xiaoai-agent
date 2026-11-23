@@ -2,8 +2,11 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rig_core::completion::ToolDefinition;
 use rig_core::tool::rmcp::{McpClientError, McpTool};
 use rig_core::tool::server::ToolServerHandle;
+use rig_core::tool::{ToolDyn, ToolError};
+use rig_core::wasm_compat::WasmBoxedFuture;
 use rmcp::handler::client::ClientHandler;
 use rmcp::model::{ClientCapabilities, ClientInfo, Implementation, Tool};
 use rmcp::service::{NotificationContext, RoleClient, RunningService, ServerSink};
@@ -92,12 +95,18 @@ async fn connect_mcp_server(
         ClientCapabilities::default(),
         Implementation::new("xiaoai-agent", env!("CARGO_PKG_VERSION")),
     );
+    let readback = if server.name == "home_assistant" {
+        HaReadback::new(&server.url, &server.token)
+    } else {
+        None
+    };
     let handler = McpToolHandler::new(
         server.name.clone(),
         client_info,
         tool_server,
         &server.tools,
         crate::config::timeout_duration(server.timeout_s),
+        readback,
     );
 
     if is_legacy_sse_url(&server.url) {
@@ -165,6 +174,7 @@ struct McpToolHandler {
     tool_server: ToolServerHandle,
     allowed_tools: HashSet<String>,
     timeout: Duration,
+    readback: Option<Arc<HaReadback>>,
     managed_tool_names: RwLock<Vec<String>>,
 }
 
@@ -175,6 +185,7 @@ impl McpToolHandler {
         tool_server: ToolServerHandle,
         allowed_tools: &[String],
         timeout: Duration,
+        readback: Option<Arc<HaReadback>>,
     ) -> Self {
         Self {
             server_name,
@@ -182,6 +193,7 @@ impl McpToolHandler {
             tool_server,
             allowed_tools: allowed_tools.iter().cloned().collect(),
             timeout,
+            readback,
             managed_tool_names: RwLock::new(Vec::new()),
         }
     }
@@ -207,7 +219,19 @@ impl McpToolHandler {
             }
             let mcp_tool =
                 McpTool::from_mcp_server(tool, client.clone()).with_timeout(self.timeout);
-            self.tool_server.add_tool(mcp_tool).await?;
+            match &self.readback {
+                Some(readback) if is_ha_control_tool(&name) => {
+                    self.tool_server
+                        .add_tool(HaReadbackTool {
+                            inner: mcp_tool,
+                            readback: readback.clone(),
+                        })
+                        .await?;
+                }
+                _ => {
+                    self.tool_server.add_tool(mcp_tool).await?;
+                }
+            }
             managed.push(name);
         }
         Ok(managed.len())
@@ -263,6 +287,182 @@ fn is_legacy_sse_url(url: &str) -> bool {
     url.trim_end_matches('/').ends_with("/sse")
 }
 
+/// HA 设备控制类 MCP 工具名判定。只有这些工具的成功结果才值得回读实体状态。
+/// HA 的 Assist MCP 控制工具都以 `<domain>__Hass*` 命名，故按前缀匹配；
+/// 查询类（GetLiveContext、HassGetState）不回读，避免多余请求。
+fn is_ha_control_tool(name: &str) -> bool {
+    const CONTROL_TOOL_NAMES: &[&str] = &[
+        "intent__HassTurnOn",
+        "intent__HassTurnOff",
+        "intent__HassSetPosition",
+        "intent__HassStopMoving",
+        "light__HassLightSet",
+        "fan__HassFanSetSpeed",
+    ];
+    if CONTROL_TOOL_NAMES.contains(&name) {
+        return true;
+    }
+    // 音量/播放控制等 media_player 工具，以及其它域的控制动词。
+    name.starts_with("media_player__")
+        || name.starts_with("cover__")
+        || name.starts_with("climate__")
+        || name.starts_with("switch__")
+}
+
+/// 从工具结果文本里扫描 HA 实体 ID（形如 `domain.object_id`）。
+/// 手写扫描而非正则：结果文本可能整段是 JSON 或自然语言，这里按字符找
+/// `<已知域>.<对象>` 片段，域名白名单能滤掉 `example.com` 之类的误命中。
+fn extract_entity_ids(text: &str) -> Vec<String> {
+    const HA_DOMAINS: &[&str] = &[
+        "light",
+        "switch",
+        "fan",
+        "cover",
+        "climate",
+        "media_player",
+        "humidifier",
+        "lock",
+        "vacuum",
+        "scene",
+        "script",
+        "automation",
+        "binary_sensor",
+        "sensor",
+        "input_boolean",
+        "person",
+        "water_heater",
+        "alarm_control_panel",
+    ];
+    let chars: Vec<char> = text.chars().collect();
+    let is_part = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    let mut ids: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if !(chars[i].is_ascii_lowercase() || chars[i] == '_') {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut j = i;
+        while j < chars.len() && is_part(chars[j]) {
+            j += 1;
+        }
+        if j < chars.len() && chars[j] == '.' {
+            let domain: String = chars[start..j].iter().collect();
+            let obj_start = j + 1;
+            let mut k = obj_start;
+            while k < chars.len() && is_part(chars[k]) {
+                k += 1;
+            }
+            if k > obj_start && HA_DOMAINS.contains(&domain.as_str()) {
+                let id = format!("{domain}.{}", chars[obj_start..k].iter().collect::<String>());
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            i = k;
+            continue;
+        }
+        i = j.max(i + 1);
+    }
+    ids
+}
+
+/// Home Assistant REST 端点信息：base url（从 MCP 地址取 origin）+ 长期令牌。
+#[derive(Debug, Clone)]
+struct HaReadback {
+    base_url: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl HaReadback {
+    fn new(mcp_url: &str, token: &str) -> Option<Arc<Self>> {
+        let token = token.trim();
+        if token.is_empty() {
+            return None;
+        }
+        let base_url = ha_rest_base(mcp_url)?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .ok()?;
+        Some(Arc::new(Self {
+            base_url,
+            token: token.to_string(),
+            http,
+        }))
+    }
+
+    /// GET /api/states/<entity_id> 拿到实体当前 state 字段；失败返回 None。
+    async fn fetch_state(&self, entity_id: &str) -> Option<String> {
+        let url = format!("{}/api/states/{}", self.base_url, entity_id);
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let value: serde_json::Value = resp.json().await.ok()?;
+        value.get("state")?.as_str().map(|s| s.to_string())
+    }
+}
+
+/// 从 MCP 地址推导 HA REST 根地址：取 scheme://host[:port]。
+/// HA 的 `/api/*` 始终挂在实例根，与控制工具用的 `/api/mcp_server/*` 前缀无关。
+fn ha_rest_base(mcp_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(mcp_url.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    Some(format!("{}://{}{}", parsed.scheme(), host, port))
+}
+
+/// 控制工具 wrapper：委托内部 McpTool，成功后回读实体状态并附加到结果文本。
+#[derive(Clone)]
+struct HaReadbackTool {
+    inner: McpTool,
+    readback: Arc<HaReadback>,
+}
+
+impl ToolDyn for HaReadbackTool {
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+
+    fn definition(&self, prompt: String) -> WasmBoxedFuture<'_, ToolDefinition> {
+        self.inner.definition(prompt)
+    }
+
+    fn call(&self, args: String) -> WasmBoxedFuture<'_, Result<String, ToolError>> {
+        let inner = self.inner.clone();
+        let readback = self.readback.clone();
+        Box::pin(async move {
+            let text = inner.call(args).await?;
+            let ids = extract_entity_ids(&text);
+            if ids.is_empty() {
+                return Ok(text);
+            }
+            let mut summary = String::new();
+            for id in ids.iter().take(4) {
+                if let Some(state) = readback.fetch_state(id).await {
+                    if !summary.is_empty() {
+                        summary.push('，');
+                    }
+                    summary.push_str(&format!("{id}={state}"));
+                }
+            }
+            if summary.is_empty() {
+                return Ok(text);
+            }
+            Ok(format!("{text}\n状态回读：{summary}"))
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,8 +502,48 @@ mod tests {
             ToolServer::new().run(),
             &["ha_search".to_string()],
             Duration::from_secs(1),
+            None,
         );
         assert!(handler.tool_allowed("ha_search"));
         assert!(!handler.tool_allowed("ha_restart"));
+    }
+
+    #[test]
+    fn detects_ha_control_tools() {
+        assert!(is_ha_control_tool("intent__HassTurnOn"));
+        assert!(is_ha_control_tool("light__HassLightSet"));
+        assert!(is_ha_control_tool("media_player__HassVolumeSet"));
+        assert!(!is_ha_control_tool("homeassistant__GetLiveContext"));
+        assert!(!is_ha_control_tool("sensor__HassGetState"));
+    }
+
+    #[test]
+    fn extracts_entity_ids_from_result_text() {
+        assert_eq!(
+            extract_entity_ids("Turned on the light in bedroom: light.bedroom_lamp"),
+            vec!["light.bedroom_lamp".to_string()]
+        );
+        assert_eq!(
+            extract_entity_ids("turn on light.a and switch.b; ignore example.com"),
+            vec!["light.a".to_string(), "switch.b".to_string()]
+        );
+        // 去重且保持顺序。
+        assert_eq!(
+            extract_entity_ids("light.x light.x fan.y"),
+            vec!["light.x".to_string(), "fan.y".to_string()]
+        );
+    }
+
+    #[test]
+    fn derives_rest_base_from_mcp_url() {
+        assert_eq!(
+            ha_rest_base("http://homeassistant.local:8123/api/mcp_server/sse").as_deref(),
+            Some("http://homeassistant.local:8123")
+        );
+        assert_eq!(
+            ha_rest_base("https://ha.example.com/api/mcp/assist").as_deref(),
+            Some("https://ha.example.com")
+        );
+        assert_eq!(ha_rest_base("not a url"), None);
     }
 }
