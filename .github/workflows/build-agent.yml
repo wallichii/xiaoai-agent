@@ -105,6 +105,49 @@ jobs:
           name: xiaoai-agent-armv7-glibc-2.25
           path: dist
 
+      # 音箱的 /data 只剩十几 MB，放不下 7MB 以上的未压缩 ELF，部署时一律用
+      # gzip 镜像。这里按 README 的约定打成可直接推上设备的包：
+      # xiaoai-agent.gz、start-agent.sh（整套语音接管逻辑都在这份脚本里）、
+      # agent.example.yaml 模板，外加 SHA256SUMS 供安装前核对。
+      # `-n` 去掉 gzip 头部时间戳，同样的二进制产出字节一致的镜像，方便比对。
+      - name: Build firmware package
+        run: |
+          set -euo pipefail
+          mkdir -p pkg
+          cp dist/xiaoai-agent pkg/xiaoai-agent
+          chmod +x pkg/xiaoai-agent
+          gzip -9 -n -c pkg/xiaoai-agent > pkg/xiaoai-agent.gz
+          cp xiaoai-agent/start-agent.sh pkg/start-agent.sh
+          cp xiaoai-agent/agent.example.yaml pkg/agent.example.yaml
+          cat > pkg/INSTALL.txt <<'EOF'
+          XiaoAI Agent 可部署包
+          目标平台：ARMv7 hard-float, glibc 2.25
+          已验证机型：LX06（小爱音箱 Pro）1.94.13、OH2P（Xiaomi 智能音箱 Pro）1.62.2
+          前提：先刷本仓库重新打包的补丁固件，再按下面的步骤部署。
+
+          包内容
+            xiaoai-agent.gz      运行镜像，放到 /data/open-xiaoai/xiaoai-agent.gz
+            start-agent.sh       启动脚本，放到 /data/open-xiaoai/start-agent.sh
+            agent.example.yaml   配置模板，参照它写 /data/open-xiaoai/agent.yaml
+
+          安装（dropbear 没有 sftp-server，scp 不可用，用管道传输）
+            SSH="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o HostKeyAlgorithms=+ssh-rsa"
+            cat xiaoai-agent.gz | ssh $SSH root@<音箱IP> 'cat > /data/open-xiaoai/xiaoai-agent.gz'
+            cat start-agent.sh | ssh $SSH root@<音箱IP> 'cat > /data/open-xiaoai/start-agent.sh && chmod +x /data/open-xiaoai/start-agent.sh'
+            ssh $SSH root@<音箱IP> '/data/open-xiaoai/start-agent.sh restart'
+
+          默认 SSH 密码 open-xiaoai。agent.yaml 里的 ${VAR} 占位符由同目录 env.sh 注入，
+          真实密钥不要写进仓库。升级只需重推 xiaoai-agent.gz 后 restart；
+          若怀疑没生效，先删掉 /tmp/xiaoai-agent/xiaoai-agent 再重启。
+          EOF
+          cat > pkg/SHA256SUMS.txt <<EOF
+          $(cd pkg && sha256sum xiaoai-agent.gz start-agent.sh agent.example.yaml)
+          EOF
+          tar -C pkg --owner=0 --group=0 --numeric-owner -czf \
+            "dist/xiaoai-agent-${GITHUB_REF_NAME}-armv7-glibc2.25.tar.gz" \
+            xiaoai-agent.gz start-agent.sh agent.example.yaml INSTALL.txt SHA256SUMS.txt
+          tar -tzf "dist/xiaoai-agent-${GITHUB_REF_NAME}-armv7-glibc2.25.tar.gz"
+
       - name: Publish release asset
         env:
           GH_TOKEN: ${{ github.token }}
@@ -114,13 +157,22 @@ jobs:
           chmod +x dist/xiaoai-agent
 
           tag="$GITHUB_REF_NAME"
-          asset="dist/xiaoai-agent#xiaoai-agent-armv7-glibc-2.25"
+          package="dist/xiaoai-agent-${tag}-armv7-glibc2.25.tar.gz"
+          asset_binary="dist/xiaoai-agent#xiaoai-agent-armv7-glibc-2.25"
           cat > release-notes.md <<'EOF'
-          XiaoAI Agent ARMv7 hard-float binary.
+          XiaoAI Agent ARMv7 hard-float release.
 
           Target: armv7-unknown-linux-gnueabihf.2.25
           Verified on: LX06 (小爱音箱 Pro) firmware 1.94.13
           Also supported: OH2P (Xiaomi Smart Speaker Pro) firmware 1.62.2
+
+          Assets:
+          - xiaoai-agent-armv7-glibc-2.25: raw ELF, for inspection only
+          - xiaoai-agent-<tag>-armv7-glibc2.25.tar.gz: deploy package
+
+          The deploy package contains the gzip runtime image (xiaoai-agent.gz),
+          start-agent.sh, agent.example.yaml and SHA256SUMS.txt; INSTALL.txt in
+          the archive lists the pipe-based deployment commands.
 
           Flash the patched firmware from this repository first; the runtime
           speech takeover is installed by start-agent.sh, not by the firmware.
@@ -128,9 +180,9 @@ jobs:
           EOF
 
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$asset" --clobber
+            gh release upload "$tag" "$asset_binary" "$package" --clobber
           else
-            gh release create "$tag" "$asset" \
+            gh release create "$tag" "$asset_binary" "$package" \
               --title "$tag" \
               --notes-file release-notes.md \
               --verify-tag
