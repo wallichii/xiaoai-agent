@@ -3,6 +3,8 @@ FROM rust:1.96-bookworm AS builder
 WORKDIR /src
 COPY agent-console/Cargo.toml agent-console/Cargo.lock ./
 COPY agent-console/src ./src
+# main.rs 用 include_str!("../static/...") 内嵌前端，builder 阶段必须带上
+COPY agent-console/static ./static
 RUN cargo build --release
 
 FROM debian:bookworm-slim
