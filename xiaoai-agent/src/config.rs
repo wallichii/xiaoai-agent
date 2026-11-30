@@ -2,7 +2,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
@@ -16,7 +16,9 @@ pub struct AppConfig {
     pub agent: AgentConfig,
     pub mcp: McpConfig,
     pub music: MusicConfig,
+    pub radio: RadioConfig,
     pub airplay: AirPlayConfig,
+    pub shortcut: ShortcutConfig,
 }
 
 impl AppConfig {
@@ -912,6 +914,47 @@ impl Default for MusicConfig {
             navidrome: NavidromeConfig::default(),
             qq: QqConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct RadioConfig {
+    pub enabled: bool,
+    pub timeout_s: f64,
+    pub stations: Vec<RadioStation>,
+}
+
+impl Default for RadioConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout_s: 8.0,
+            stations: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct RadioStation {
+    pub name: String,
+    pub url: String,
+    pub genre: Option<String>,
+    pub region: Option<String>,
+}
+
+/// 快捷命令：高频播控口令（停止/暂停/下一首/换台等）整句精确匹配后
+/// 直接执行播控并跳过 LLM，把这类轮次的响应从秒级降到毫秒级。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ShortcutConfig {
+    pub enabled: bool,
+}
+
+impl Default for ShortcutConfig {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 

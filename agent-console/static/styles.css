@@ -181,6 +181,19 @@ textarea { min-height: 84px; resize: vertical; font-family: ui-monospace, "SFMon
 }
 .server-row .field label { font-size: 11.5px; }
 
+.station-row {
+  display: grid;
+  grid-template-columns: 1.2fr 2fr 1fr 1fr auto;
+  gap: 10px;
+  align-items: end;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  margin-bottom: 10px;
+  background: var(--panel-soft);
+}
+.station-row .field label { font-size: 11.5px; }
+
 .alarm-table { width: 100%; border-collapse: collapse; }
 .alarm-table th, .alarm-table td {
   text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--line); font-size: 13.5px;
@@ -312,5 +325,6 @@ pre {
   .nav { position: static; flex-direction: row; overflow-x: auto; padding-bottom: 6px; }
   .nav button { white-space: nowrap; }
   .server-row { grid-template-columns: 1fr 1fr; }
+  .station-row { grid-template-columns: 1fr 1fr; }
   .foot { flex-direction: column; gap: 4px; }
 }

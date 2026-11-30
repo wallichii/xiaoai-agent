@@ -197,6 +197,28 @@ music:
     quality: "320"
     timeout_s: 8
 
+radio:
+  enabled: false
+  # Stream reachability check timeout before starting playback.
+  timeout_s: 8
+  # Stations are matched by name or FM frequency (e.g. FM97.4).
+  # `next_radio_station` cycles through this list in order.
+  stations: []
+  #  stations:
+  #    - name: 中国之声
+  #      url: http://example.cn/cnr.m3u8
+  #      genre: news
+  #      region: national
+  #    - name: Music Radio
+  #      url: http://example.cn/fm974.m3u8
+  #      genre: music
+  #      region: national
+
+shortcut:
+  # High-frequency playback commands (stop / pause / next / 换台 ...) are matched
+  # as whole sentences after normalization and executed directly, skipping the LLM.
+  enabled: true
+
 airplay:
   enabled: false
   name: XiaoAI AirPlay

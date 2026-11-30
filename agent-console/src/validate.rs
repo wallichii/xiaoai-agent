@@ -169,6 +169,25 @@ pub fn validate(config: &Yaml) -> anyhow::Result<()> {
         }
     }
 
+    // 电台频道数组整体由维护页编辑；空行会在保存时拦住，
+    // 避免部署后 agent 侧匹配到无名频道。
+    if let Some(stations) = get(&json, &["radio", "stations"]).and_then(Json::as_array) {
+        for (index, station) in stations.iter().enumerate() {
+            let name = station
+                .get("name")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .trim();
+            if name.is_empty() {
+                bail!("radio.stations[{index}].name 不能为空");
+            }
+            let url = station.get("url").and_then(Json::as_str).unwrap_or("");
+            if url.trim().is_empty() {
+                bail!("radio.stations[{index}]（{name}）未填写流地址");
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -230,5 +249,19 @@ mod tests {
     fn rejects_bad_timezone() {
         let cfg = config(json!({"agent": {"timezone": "Mars/Base"}}));
         assert!(validate(&cfg).is_err());
+    }
+
+    #[test]
+    fn rejects_radio_station_without_url() {
+        let cfg = config(json!({"radio": {"stations": [{"name": "中国之声", "url": ""}]}}));
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("流地址"), "{err}");
+    }
+
+    #[test]
+    fn rejects_radio_station_without_name() {
+        let cfg = config(json!({"radio": {"stations": [{"name": " ", "url": "http://a"}]}}));
+        let err = validate(&cfg).unwrap_err().to_string();
+        assert!(err.contains("name 不能为空"), "{err}");
     }
 }

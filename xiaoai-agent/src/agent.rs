@@ -20,6 +20,7 @@ use crate::config::{timeout_duration, AppConfig, LlmEndpoint, LlmProtocol, LlmTh
 use crate::device::Device;
 use crate::mcp::McpConnections;
 use crate::music::MusicService;
+use crate::radio::RadioService;
 use crate::tools::*;
 
 pub const SPEAKER_AGENT_INSTRUCTIONS: &str = concat!(
@@ -55,6 +56,10 @@ pub const SPEAKER_AGENT_INSTRUCTIONS: &str = concat!(
     "用户明确说随机加几首到队列时，调用 add_random_music_to_play_queue。",
     "用户说下一首、上一首、暂停、继续播放时，调用对应的音乐播放控制工具。",
     "如果候选不明确或播放失败，再简短追问或说明原因。",
+    "当用户要求收听电台、广播、某个频率（如 FM97.4）或中央人民广播电台等频道时，必须调用电台工具。",
+    "听电台优先调用 play_radio_station，可传频道名或频率；用户说换台、下一个电台时调用 next_radio_station；",
+    "用户问有哪些电台、电台列表时调用 list_radio_stations；用户说关闭电台、停止广播时调用 stop_radio；",
+    "如果用户说的是具体歌曲、歌手或歌单，仍然使用音乐工具，不要用电台工具。",
     "当音乐工具提示需要网易云验证码登录，或用户要求登录网易云时，",
     "先调用 request_music_login_code 发送验证码；用户报出短信数字后，",
     "调用 submit_music_login_code 完成登录；登录 cookie 只在本次进程内保存。",
@@ -124,6 +129,7 @@ impl AgentRuntime {
         config: Arc<AppConfig>,
         device: Device,
         music: Arc<MusicService>,
+        radio: Arc<RadioService>,
     ) -> anyhow::Result<Self> {
         let control = Arc::new(Mutex::new(AgentControl::default()));
         // 倒计时守护任务：负责阶段性播报和最后一分钟滴答声。
@@ -153,6 +159,22 @@ impl AgentRuntime {
             .tool(PlayMusicPlaylist::new(music.clone()))
             .tool(PlayDailyMusic::new(music))
             .run();
+        // 电台工具仅在启用时注册，避免未配置频道时模型误调；
+        // 与 MCP 工具相同，通过 handle 动态追加。
+        if config.radio.enabled {
+            if let Err(err) = tool_server.add_tool(PlayRadioStation::new(radio.clone())).await {
+                warn!("failed to register play_radio_station: {err:?}");
+            }
+            if let Err(err) = tool_server.add_tool(ListRadioStations::new(radio.clone())).await {
+                warn!("failed to register list_radio_stations: {err:?}");
+            }
+            if let Err(err) = tool_server.add_tool(StopRadio::new(radio.clone())).await {
+                warn!("failed to register stop_radio: {err:?}");
+            }
+            if let Err(err) = tool_server.add_tool(NextRadioStation::new(radio)).await {
+                warn!("failed to register next_radio_station: {err:?}");
+            }
+        }
 
         let mcp = McpConnections::connect(config.clone(), tool_server.clone()).await;
         if let Err(err) = device.stop_audio().await {

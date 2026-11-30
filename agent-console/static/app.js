@@ -223,6 +223,34 @@ const VIEWS = [
     }],
   },
   {
+    id: 'radio',
+    title: '电台',
+    note: '维护电台直播频道。next_radio_station 按下面列表顺序循环换台，调整顺序即调整换台路径；修改后点右上角「保存并部署」生效。',
+    cards: [
+      {
+        title: '电台设置',
+        fields: [
+          { p: 'radio.enabled', l: '启用电台', t: 'check' },
+          { p: 'radio.timeout_s', l: '开播探测超时（秒）', t: 'num', hint: '播放前检查流地址可达性的超时' },
+        ],
+      },
+      { title: '频道列表', custom: 'radio', hint: '名称里带上「FM97.4」这类频率即可用语音点频率' },
+    ],
+  },
+  {
+    id: 'shortcut',
+    title: '快捷',
+    note: '高频播控口令（停止播放 / 暂停 / 继续播放 / 下一首 / 切歌 / 换台 / 关闭电台等）整句精确匹配后直接执行播控，跳过大模型，响应从秒级降到毫秒级。未命中的句子照常交给模型处理。',
+    cards: [
+      {
+        title: '快捷命令',
+        fields: [
+          { p: 'shortcut.enabled', l: '启用快捷命令', t: 'check', hint: '关闭后所有语音都交给大模型决策' },
+        ],
+      },
+    ],
+  },
+  {
     id: 'airplay',
     title: 'AirPlay',
     note: '把音箱暴露为 AirPlay 接收端，输出走本机声卡。',
@@ -417,6 +445,7 @@ function fieldHtml(field) {
 function cardHtml(card) {
   let body;
   if (card.custom === 'mcp') body = mcpEditorHtml();
+  else if (card.custom === 'radio') body = radioEditorHtml();
   else if (card.custom === 'readonly') body = readonlyHtml();
   else body = `<div class="grid">${card.fields.map(fieldHtml).join('')}</div>`;
   const hint = card.hint ? `<span class="hint">${esc(card.hint)}</span>` : '';
@@ -493,6 +522,57 @@ function bindForm() {
     });
   }
 
+  panel.querySelectorAll('[data-radio-index]').forEach(input => {
+    const handler = () => {
+      const station = radioStations()[Number(input.dataset.radioIndex)];
+      if (station) station[input.dataset.radioKey] = input.value;
+    };
+    input.addEventListener('input', handler);
+    input.addEventListener('change', handler);
+  });
+
+  panel.querySelectorAll('[data-radio-remove]').forEach(button => {
+    button.addEventListener('click', () => {
+      radioStations().splice(Number(button.dataset.radioRemove), 1);
+      renderPanel();
+    });
+  });
+
+  // 换台顺序即数组顺序，上移/下移直接交换相邻频道。
+  const moveRadio = (from, to) => {
+    const stations = radioStations();
+    if (to < 0 || to >= stations.length) return;
+    const [station] = stations.splice(from, 1);
+    stations.splice(to, 0, station);
+    renderPanel();
+  };
+  panel.querySelectorAll('[data-radio-up]').forEach(button => {
+    const index = Number(button.dataset.radioUp);
+    button.addEventListener('click', () => moveRadio(index, index - 1));
+  });
+  panel.querySelectorAll('[data-radio-down]').forEach(button => {
+    const index = Number(button.dataset.radioDown);
+    button.addEventListener('click', () => moveRadio(index, index + 1));
+  });
+
+  const radioAdd = panel.querySelector('[data-radio-add]');
+  if (radioAdd) {
+    radioAdd.addEventListener('click', () => {
+      radioStations().push({ name: '', url: '', genre: '', region: '' });
+      renderPanel();
+    });
+  }
+
+  const radioExport = panel.querySelector('[data-radio-export]');
+  if (radioExport) radioExport.addEventListener('click', exportRadioStations);
+
+  const radioImport = panel.querySelector('[data-radio-import]');
+  const radioFile = panel.querySelector('#radioImportFile');
+  if (radioImport && radioFile) {
+    radioImport.addEventListener('click', () => radioFile.click());
+    radioFile.addEventListener('change', () => importRadioStations(radioFile));
+  }
+
   panel.querySelectorAll('[data-fetch-for]').forEach(button => {
     button.addEventListener('click', () => fetchModelList(button.dataset.fetchFor, button));
   });
@@ -558,6 +638,102 @@ function mcpEditorHtml() {
     </div>`).join('');
   return `<div class="grid">${rows || '<div class="empty">还没有 MCP 服务</div>'}</div>
     <button type="button" class="ghost" data-mcp-add>新增 MCP 服务</button>`;
+}
+
+function radioStations() {
+  return ((state.values.radio ||= {}).stations ||= []);
+}
+
+function radioEditorHtml() {
+  const stations = getPath(state.values, 'radio.stations') || [];
+  const rows = stations.map((station, index) => `
+    <div class="station-row">
+      <div class="field"><label>名称</label><input type="text" data-radio-index="${index}" data-radio-key="name" value="${esc(station.name || '')}" placeholder="中国之声 / Music Radio FM97.4"></div>
+      <div class="field"><label>流地址</label><input type="text" data-radio-index="${index}" data-radio-key="url" value="${esc(station.url || '')}" placeholder="http://.../stream.m3u8"></div>
+      <div class="field"><label>流派</label><input type="text" data-radio-index="${index}" data-radio-key="genre" value="${esc(station.genre || '')}" placeholder="news / music"></div>
+      <div class="field"><label>地区</label><input type="text" data-radio-index="${index}" data-radio-key="region" value="${esc(station.region || '')}" placeholder="national / 北京"></div>
+      <div class="row-actions">
+        <button type="button" class="ghost" data-radio-up="${index}" title="上移" ${index === 0 ? 'disabled' : ''}>↑</button>
+        <button type="button" class="ghost" data-radio-down="${index}" title="下移" ${index === stations.length - 1 ? 'disabled' : ''}>↓</button>
+        <button type="button" class="danger" data-radio-remove="${index}">删除</button>
+      </div>
+    </div>`).join('');
+  return `<div class="inline-row" style="margin-bottom:12px">
+      <button type="button" class="ghost" data-radio-add>新增频道</button>
+      <button type="button" class="ghost" data-radio-import>导入文件</button>
+      <button type="button" class="ghost" data-radio-export ${stations.length ? '' : 'disabled'}>导出 JSON</button>
+      <input type="file" id="radioImportFile" accept=".json,.txt,.list" hidden>
+      <span class="hint">导入支持导出的 JSON，或每行「名称,地址」的文本（# 开头为注释）</span>
+    </div>
+    ${rows || '<div class="empty">还没有电台频道，点「新增频道」或「导入文件」</div>'}`;
+}
+
+/// 把任意来源的对象列表规整成 RadioStation 形状；缺名称时用地址兜底，无地址丢弃。
+function normalizeRadioStations(list) {
+  return (Array.isArray(list) ? list : [])
+    .map(item => ({
+      name: String(item.name || item.channel || '').trim(),
+      url: String(item.url || item.stream || '').trim(),
+      genre: String(item.genre || '').trim(),
+      region: String(item.region || '').trim(),
+    }))
+    .filter(station => station.url)
+    .map(station => ({ ...station, name: station.name || station.url }));
+}
+
+function parseRadioLines(text) {
+  return text.split('\n')
+    .map(line => line.trim())
+    .filter(line => line && !line.startsWith('#'))
+    .map(line => {
+      const parts = line.split(/[,|\t]/).map(part => part.trim());
+      return parts.length >= 2
+        ? { name: parts[0], url: parts[1] }
+        : { name: parts[0], url: parts[0] };
+    })
+    .filter(station => /^https?:\/\//i.test(station.url))
+    .map(station => ({ genre: '', region: '', ...station }));
+}
+
+async function importRadioStations(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  const text = await file.text();
+  let incoming = [];
+  try {
+    const parsed = JSON.parse(text);
+    incoming = normalizeRadioStations(Array.isArray(parsed) ? parsed : parsed.stations);
+  } catch {
+    incoming = parseRadioLines(text);
+  }
+  input.value = '';
+  if (!incoming.length) {
+    toast('文件里没有解析到有效的电台频道', 'bad');
+    return;
+  }
+  const stations = radioStations();
+  const known = new Set(stations.map(station => station.url));
+  const added = incoming.filter(station => !known.has(station.url));
+  stations.push(...added);
+  renderPanel();
+  const skipped = incoming.length - added.length;
+  toast(`已导入 ${added.length} 个频道${skipped ? `，跳过 ${skipped} 个重复地址` : ''}`, 'ok');
+}
+
+function exportRadioStations() {
+  const stations = getPath(state.values, 'radio.stations') || [];
+  if (!stations.length) {
+    toast('没有可导出的频道', 'bad');
+    return;
+  }
+  const stamp = new Date().toISOString().slice(0, 19).replace(/[T:]/g, '-');
+  const blob = new Blob([JSON.stringify(stations, null, 2)], { type: 'application/json' });
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `radio-stations-${stamp}.json`;
+  link.click();
+  URL.revokeObjectURL(link.href);
+  toast(`已导出 ${stations.length} 个频道`, 'ok');
 }
 
 function readonlyHtml() {

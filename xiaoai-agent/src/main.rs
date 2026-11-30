@@ -10,7 +10,9 @@ mod keypad;
 mod mcp;
 mod mcp_legacy_sse;
 mod music;
+mod radio;
 mod shell;
+mod shortcut;
 mod speech;
 mod tools;
 mod vad;
@@ -33,7 +35,7 @@ use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
-use crate::agent::AgentRuntime;
+use crate::agent::{AgentRuntime, AgentTurnResult};
 use crate::airplay::AirPlayService;
 use crate::asr::{AsrClient, RealtimeAsrSession};
 use crate::capture::{
@@ -43,6 +45,8 @@ use crate::capture::{
 use crate::config::{AppConfig, DeviceConfig};
 use crate::device::Device;
 use crate::music::MusicService;
+use crate::radio::RadioService;
+use crate::shortcut::{match_shortcut, Shortcut};
 use crate::speech::{SpeechHandle, SpeechService, SpeechServiceEvent, SpeechTurn};
 
 const ASR_SERVICE_ERROR_PROMPT: &str = "抱歉，语音识别服务遇到问题，请稍后重试";
@@ -115,6 +119,7 @@ async fn main() -> anyhow::Result<()> {
         return verify_image(image, sig, pub_key);
     }
     tune_vm_for_low_memory();
+    protect_self_from_oom();
     let config = Arc::new(
         AppConfig::load(&cli.config)
             .with_context(|| format!("failed to load config {}", cli.config.display()))?,
@@ -126,8 +131,11 @@ async fn main() -> anyhow::Result<()> {
     let asr = AsrClient::new(config.asr.clone())?;
     let music = Arc::new(MusicService::new(config.clone(), device.clone())?);
     Arc::clone(&music).spawn_qq_keepalive();
+    let radio = Arc::new(RadioService::new(config.clone(), device.clone()));
     let airplay = AirPlayService::start(config.airplay.clone()).await?;
-    let agent = Arc::new(AgentRuntime::new(config.clone(), device.clone(), music.clone()).await?);
+    let agent = Arc::new(
+        AgentRuntime::new(config.clone(), device.clone(), music.clone(), radio.clone()).await?,
+    );
 
     info!(socket = %config.runtime.speech_socket, "xiaoai-agent ready");
     device
@@ -172,7 +180,8 @@ async fn main() -> anyhow::Result<()> {
                             "WAKE native mipns"
                         );
                         if let Some(active) = active_session.take() {
-                            interrupt_active_session(active, &music, &airplay, &device).await;
+                            interrupt_active_session(active, &music, &radio, &airplay, &device)
+                                .await;
                         }
                         cleanup_turn_leds(&device, &config.device).await;
                         // 20s 内再次唤醒视为同一段对话，保留历史；超时才重置。
@@ -191,6 +200,7 @@ async fn main() -> anyhow::Result<()> {
                             asr: asr.clone(),
                             agent: agent.clone(),
                             music: music.clone(),
+                            radio: radio.clone(),
                             airplay: airplay.clone(),
                             last_answer_at: last_answer_at.clone(),
                         };
@@ -245,7 +255,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 let active = active_session.take().expect("session was checked");
                 info!(press = ?press, "KEYPAD barge-in");
-                interrupt_active_session(active, &music, &airplay, &device).await;
+                interrupt_active_session(active, &music, &radio, &airplay, &device).await;
                 cleanup_turn_leds(&device, &config.device).await;
                 device
                     .blink_ready(config.device.led_listening, Duration::from_millis(250))
@@ -282,6 +292,7 @@ struct TurnState {
     asr: AsrClient,
     agent: Arc<AgentRuntime>,
     music: Arc<MusicService>,
+    radio: Arc<RadioService>,
     airplay: AirPlayService,
     last_answer_at: Arc<Mutex<Option<Instant>>>,
 }
@@ -302,14 +313,18 @@ async fn reject_orphaned_turn(mut turn: SpeechTurn, speech: &SpeechHandle) {
 async fn interrupt_active_session(
     active: ActiveSession,
     music: &MusicService,
+    radio: &RadioService,
     airplay: &AirPlayService,
     device: &Device,
 ) {
     active.task.abort();
     let _ = active.task.await;
-    let (music_interrupted, airplay_interrupted) =
-        tokio::join!(music.interrupt_for_wake(), airplay.interrupt_for_wake());
-    if !music_interrupted && !airplay_interrupted {
+    let (music_interrupted, radio_interrupted, airplay_interrupted) = tokio::join!(
+        music.interrupt_for_wake(),
+        radio.interrupt_for_wake(),
+        airplay.interrupt_for_wake()
+    );
+    if !music_interrupted && !radio_interrupted && !airplay_interrupted {
         device.abort_current_output().await;
     }
 }
@@ -341,6 +356,16 @@ fn tune_vm_for_low_memory() {
 /// 立刻失效，用户表现为"喊小爱同学没反应"。mipns 是麦克风通路的唯一所有者、
 /// 也没有自愈机制，而 agent 有 launcher 看门狗兜底，所以给 mipns 最低的
 /// OOM 权重，让内核改挑能自动重启的进程。
+/// 设备 118MB 内存常年吃紧，内核分配失败时 OOM killer 会随机挑受害者，
+/// agent 被杀后 watchdog 反复重启，对话轮次被腰斩、LED 卡在慢闪。
+/// agent 是核心服务，启动时把自己 oom_score_adj 压低，让位给别的进程。
+fn protect_self_from_oom() {
+    match std::fs::write("/proc/self/oom_score_adj", "-500") {
+        Ok(()) => info!("agent protected from OOM (oom_score_adj=-500)"),
+        Err(err) => warn!(%err, "failed to set own oom_score_adj"),
+    }
+}
+
 fn protect_mipns_from_oom() {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         warn!("cannot scan /proc to protect mipns from OOM");
@@ -387,6 +412,7 @@ async fn run_turn(
     }
     cleanup_turn_leds(&state.device, &state.config.device).await;
     state.music.restore_after_interruption().await;
+    state.radio.restore_after_interruption().await;
     state.airplay.restore_after_interruption().await;
     result
 }
@@ -587,6 +613,15 @@ async fn run_session(
         let capture_asr_ms = turn_started.elapsed().as_millis();
         info!("USER_ASR text={command}");
 
+        // 快捷命令通道：整句精确命中播控词表时直接执行，跳过 LLM；
+        // 命中后合成轮次结果，复用后续播报与追问流程。
+        let shortcut_hit = state
+            .config
+            .shortcut
+            .enabled
+            .then(|| match_shortcut(command))
+            .flatten();
+
         let llm_started = Instant::now();
         // 首句 TTS 与 LLM 流式并行：agent 命中首句边界就通过 channel 抛过来，
         // 这里的 task 立刻合成+播放，不等整段生成完。
@@ -605,13 +640,32 @@ async fn run_session(
                 None
             }
         });
-        let reply = match state.agent.run_turn(command, Some(first_tx)).await {
-            Ok(reply) => reply,
-            Err(err) => {
-                let _ = first_play.await;
-                speak_service_error(&state.device, led, LLM_SERVICE_ERROR_PROMPT).await;
-                return Err(err.context("LLM failed after retries"));
+        let reply = match shortcut_hit {
+            Some(shortcut) => {
+                // 不经过模型，首句 channel 不会有内容：关掉发送端让 first_play 立即结束。
+                drop(first_tx);
+                let confirm = apply_shortcut(shortcut, &state).await;
+                info!(
+                    turn_id,
+                    ?shortcut,
+                    shortcut_ms = llm_started.elapsed().as_millis() as u64,
+                    "SHORTCUT executed"
+                );
+                AgentTurnResult {
+                    text: confirm.to_string(),
+                    should_end: false,
+                    end_reason: String::new(),
+                    first_sentence_len: None,
+                }
             }
+            None => match state.agent.run_turn(command, Some(first_tx)).await {
+                Ok(reply) => reply,
+                Err(err) => {
+                    let _ = first_play.await;
+                    speak_service_error(&state.device, led, LLM_SERVICE_ERROR_PROMPT).await;
+                    return Err(err.context("LLM failed after retries"));
+                }
+            },
         };
         let llm_ms = llm_started.elapsed().as_millis() as u64;
         state.device.shut_led(led.led_thinking).await;
@@ -712,6 +766,45 @@ async fn run_session(
                 return Ok(());
             }
         };
+    }
+}
+
+/// 执行快捷命令并返回播报确认文案。播控方法返回的 JSON 状态只写日志，
+/// 快捷通道不进模型上下文，对用户只保留一句固定短确认。
+async fn apply_shortcut(shortcut: Shortcut, state: &TurnState) -> &'static str {
+    match shortcut {
+        Shortcut::StopAll => {
+            let result = state.radio.stop().await;
+            info!(?result, "shortcut stop radio");
+            let result = state.music.stop().await;
+            info!(?result, "shortcut stop music");
+            "已停止播放"
+        }
+        Shortcut::StopRadio => {
+            let result = state.radio.stop().await;
+            info!(?result, "shortcut stop radio");
+            "电台已关闭"
+        }
+        Shortcut::Pause => {
+            let result = state.music.pause().await;
+            info!(?result, "shortcut pause music");
+            "已暂停"
+        }
+        Shortcut::Resume => {
+            let result = state.music.resume().await;
+            info!(?result, "shortcut resume music");
+            "继续播放"
+        }
+        Shortcut::NextSong => {
+            let result = state.music.next().await;
+            info!(?result, "shortcut next music");
+            "播放下一首"
+        }
+        Shortcut::NextStation => {
+            let result = state.radio.next().await;
+            info!(?result, "shortcut next radio");
+            "换到下一个电台"
+        }
     }
 }
 

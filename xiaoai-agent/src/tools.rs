@@ -14,6 +14,7 @@ use tracing::info;
 use crate::agent::AgentControl;
 use crate::config::{timeout_duration, AppConfig, WEB_SEARCH_BACKENDS};
 use crate::music::MusicService;
+use crate::radio::RadioService;
 use crate::weather::WeatherService;
 
 #[derive(Debug, thiserror::Error)]
@@ -1534,6 +1535,79 @@ music_tool!(
     "播放 QQ 音乐的每日推荐（每天 30 首），替换当前队列并立即开始播放。仅在 music.provider 为 qq 时可用。",
     json!({}),
     |music: Arc<MusicService>, _args: EmptyArgs| async move { music.play_daily().await }
+);
+
+macro_rules! radio_tool {
+    ($tool:ident, $args:ty, $name:literal, $desc:literal, $schema:expr, $body:expr) => {
+        #[derive(Clone)]
+        pub struct $tool {
+            radio: Arc<RadioService>,
+        }
+
+        impl $tool {
+            pub fn new(radio: Arc<RadioService>) -> Self {
+                Self { radio }
+            }
+        }
+
+        impl Tool for $tool {
+            const NAME: &'static str = $name;
+            type Error = ToolCallError;
+            type Args = $args;
+            type Output = String;
+
+            async fn definition(&self, _: String) -> ToolDefinition {
+                definition(Self::NAME, $desc, $schema)
+            }
+
+            async fn call(&self, args: Self::Args) -> Result<Self::Output, Self::Error> {
+                let value = ($body)(self.radio.clone(), args).await;
+                Ok(as_json_text(value))
+            }
+        }
+    };
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlayRadioArgs {
+    #[serde(default)]
+    query: String,
+}
+
+radio_tool!(
+    PlayRadioStation,
+    PlayRadioArgs,
+    "play_radio_station",
+    "播放电台直播频道。query 传频道名（如 中国之声）或频率（如 FM97.4）做模糊匹配；留空则继续当前频道或播放列表第一个。电台是直播流，播放后会一直播下去，直到用户要求停止或换台。",
+    json!({"query": {"type": "string"}}),
+    |radio: Arc<RadioService>, args: PlayRadioArgs| async move { radio.play(&args.query).await }
+);
+
+radio_tool!(
+    ListRadioStations,
+    EmptyArgs,
+    "list_radio_stations",
+    "列出已配置的电台频道，返回名称、流派、地区等信息，用于回答「有哪些电台」。",
+    json!({}),
+    |radio: Arc<RadioService>, _args: EmptyArgs| async move { radio.list().await }
+);
+
+radio_tool!(
+    StopRadio,
+    EmptyArgs,
+    "stop_radio",
+    "停止当前正在播放的电台直播。用户说停止电台、关闭广播时使用；不要用音乐停止工具代替。",
+    json!({}),
+    |radio: Arc<RadioService>, _args: EmptyArgs| async move { radio.stop().await }
+);
+
+radio_tool!(
+    NextRadioStation,
+    EmptyArgs,
+    "next_radio_station",
+    "切换到配置列表中的下一个电台频道（按列表顺序循环）。用户说换台、下一个电台时使用。",
+    json!({}),
+    |radio: Arc<RadioService>, _args: EmptyArgs| async move { radio.next().await }
 );
 
 #[allow(dead_code)]
