@@ -942,6 +942,13 @@ pub struct RadioStation {
     pub url: String,
     pub genre: Option<String>,
     pub region: Option<String>,
+    /// 由控制台「电台目录订阅」自动维护的频道标记；手动频道保持 false。
+    /// agent 本身不区分来源，仅原样透传，供控制台同步时保留手动频道。
+    #[serde(default)]
+    pub synced: bool,
+    /// 订阅来源名称（多来源订阅时控制台按它整体替换对应频道）；同样仅透传。
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 /// 快捷命令：高频播控口令（停止/暂停/下一首/换台等）整句精确匹配后

@@ -201,6 +201,19 @@ radio:
   enabled: false
   # Stream reachability check timeout before starting playback.
   timeout_s: 8
+  # Optional directory subscriptions maintained by agent-console: on a schedule
+  # each enabled source fetches the radio-browser directory (country + optional
+  # tag), probes streams and replaces only the stations whose `source` matches.
+  # Manual stations and other sources' stations are never touched.
+  # The agent itself only reads `stations`; this list is for the console.
+  subscriptions: []
+  #  subscriptions:
+  #    - name: 全国电台
+  #      country: CN
+  #      tag: ""            # optional radio-browser tag filter, e.g. news
+  #      enabled: true
+  #      interval_hours: 24
+  #      limit: 400
   # Stations are matched by name or FM frequency (e.g. FM97.4).
   # `next_radio_station` cycles through this list in order.
   stations: []

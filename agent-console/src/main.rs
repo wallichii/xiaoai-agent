@@ -6,6 +6,7 @@ mod config_store;
 mod firmware;
 mod history;
 mod models;
+mod radio_sync;
 mod speaker;
 mod speaker_settings;
 mod speakers;
@@ -53,13 +54,15 @@ struct SyncBoard {
 }
 
 #[derive(Clone)]
-struct AppState {
+pub struct AppState {
     /// 多台音箱的连接参数与当前选中设备。
-    registry: Arc<SpeakerRegistry>,
+    pub(crate) registry: Arc<SpeakerRegistry>,
     /// 镜像内自带的 agent.example.yaml，用来识别「仍是模板」。
     template: PathBuf,
-    deploy_lock: Arc<Mutex<()>>,
+    pub(crate) deploy_lock: Arc<Mutex<()>>,
     sync_board: Arc<Mutex<SyncBoard>>,
+    /// 电台目录订阅同步的最近状态。
+    pub(crate) radio_board: Arc<Mutex<radio_sync::RadioSyncBoard>>,
 }
 
 #[derive(Clone)]
@@ -156,7 +159,11 @@ async fn main() -> anyhow::Result<()> {
         template,
         deploy_lock: Arc::new(Mutex::new(())),
         sync_board: Arc::new(Mutex::new(SyncBoard::default())),
+        radio_board: Arc::new(Mutex::new(radio_sync::RadioSyncBoard::default())),
     };
+
+    // 电台目录订阅：radio.subscription.enabled 时按周期刷新订阅频道并部署。
+    radio_sync::spawn(state.clone());
 
     // 定时把所有音箱日志里的问答同步到 NAS，页面随时可以查询。
     {
@@ -222,6 +229,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/history", get(get_history))
         .route("/api/history/sync", post(sync_history_api))
         .route("/api/models", post(models::list_models))
+        .route("/api/radio/sync", get(radio_sync::get_status).post(radio_sync::trigger_now))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/config/import", post(import_config))
         .route("/api/config/clone", post(clone_config))
@@ -329,7 +337,7 @@ fn config_timezone(state: &AppState) -> Tz {
     read_timezone(&store_for(state, &settings.id))
 }
 
-fn store_for(state: &AppState, id: &str) -> ConfigStore {
+pub(crate) fn store_for(state: &AppState, id: &str) -> ConfigStore {
     let paths = state.registry.paths(id);
     ConfigStore::new(paths.config, state.template.clone(), paths.backups)
 }
@@ -1161,9 +1169,9 @@ async fn redeploy(State(state): State<AppState>) -> ApiResult {
 }
 
 #[derive(Default)]
-struct DeployOutcome {
-    ok: bool,
-    rolled_back: bool,
+pub(crate) struct DeployOutcome {
+    pub ok: bool,
+    pub rolled_back: bool,
 }
 
 /// 部署前把音箱上正在运行的配置存一份到 NAS 备份目录，覆盖前留好退路。
@@ -1189,7 +1197,7 @@ async fn backup_device_config(store: &ConfigStore, speaker: &Speaker, steps: &mu
 }
 
 /// 推送 → 重启 → 确认进程存活；失败则回滚到 previous 再重启一次。
-async fn deploy(
+pub(crate) async fn deploy(
     store: &ConfigStore,
     speaker: &Speaker,
     new_yaml: &str,

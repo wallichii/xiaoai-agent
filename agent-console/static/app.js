@@ -24,6 +24,10 @@ const state = {
   syslogText: '',
   syslogError: '',
   syslogSources: null,
+  radioSync: null,
+  radioSyncError: '',
+  radioSyncBusy: false,
+  radioShowSynced: false,
 };
 
 const VIEWS = [
@@ -234,6 +238,11 @@ const VIEWS = [
           { p: 'radio.timeout_s', l: '开播探测超时（秒）', t: 'num', hint: '播放前检查流地址可达性的超时' },
         ],
       },
+      {
+        title: '目录订阅',
+        custom: 'radiosubs',
+        hint: '每个来源定时从 radio-browser（国家代码 + 可选标签）抓取目录、探活清洗后整体替换该来源的订阅频道；手动频道与其它来源互不影响',
+      },
       { title: '频道列表', custom: 'radio', hint: '名称里带上「FM97.4」这类频率即可用语音点频率' },
     ],
   },
@@ -387,6 +396,7 @@ function switchView(id) {
   state.view = id;
   renderNav();
   if (id === 'alarms') loadAlarms();
+  if (id === 'radio') loadRadioSync();
   renderPanel();
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
@@ -446,6 +456,7 @@ function cardHtml(card) {
   let body;
   if (card.custom === 'mcp') body = mcpEditorHtml();
   else if (card.custom === 'radio') body = radioEditorHtml();
+  else if (card.custom === 'radiosubs') body = `<div id="radioSubsBox">${radioSubsHtml()}</div>`;
   else if (card.custom === 'readonly') body = readonlyHtml();
   else body = `<div class="grid">${card.fields.map(fieldHtml).join('')}</div>`;
   const hint = card.hint ? `<span class="hint">${esc(card.hint)}</span>` : '';
@@ -573,6 +584,16 @@ function bindForm() {
     radioFile.addEventListener('change', () => importRadioStations(radioFile));
   }
 
+  const radioExpand = panel.querySelector('[data-radio-expand-synced]');
+  if (radioExpand) {
+    radioExpand.addEventListener('click', () => {
+      state.radioShowSynced = !state.radioShowSynced;
+      renderPanel();
+    });
+  }
+
+  bindRadioSubsControls(panel);
+
   panel.querySelectorAll('[data-fetch-for]').forEach(button => {
     button.addEventListener('click', () => fetchModelList(button.dataset.fetchFor, button));
   });
@@ -646,18 +667,26 @@ function radioStations() {
 
 function radioEditorHtml() {
   const stations = getPath(state.values, 'radio.stations') || [];
-  const rows = stations.map((station, index) => `
+  const entries = stations.map((station, index) => ({ station, index }));
+  const manual = entries.filter(item => !item.station.synced);
+  const synced = entries.filter(item => item.station.synced);
+  const shown = state.radioShowSynced ? entries : manual;
+  const rows = shown.map(({ station, index }) => `
     <div class="station-row">
-      <div class="field"><label>名称</label><input type="text" data-radio-index="${index}" data-radio-key="name" value="${esc(station.name || '')}" placeholder="中国之声 / Music Radio FM97.4"></div>
+      <div class="field"><label>名称${station.synced ? ` <span class="muted">[订阅${station.source ? '·' + esc(station.source) : ''}]</span>` : ''}</label><input type="text" data-radio-index="${index}" data-radio-key="name" value="${esc(station.name || '')}" placeholder="中国之声 / Music Radio FM97.4"></div>
       <div class="field"><label>流地址</label><input type="text" data-radio-index="${index}" data-radio-key="url" value="${esc(station.url || '')}" placeholder="http://.../stream.m3u8"></div>
       <div class="field"><label>流派</label><input type="text" data-radio-index="${index}" data-radio-key="genre" value="${esc(station.genre || '')}" placeholder="news / music"></div>
       <div class="field"><label>地区</label><input type="text" data-radio-index="${index}" data-radio-key="region" value="${esc(station.region || '')}" placeholder="national / 北京"></div>
       <div class="row-actions">
-        <button type="button" class="ghost" data-radio-up="${index}" title="上移" ${index === 0 ? 'disabled' : ''}>↑</button>
-        <button type="button" class="ghost" data-radio-down="${index}" title="下移" ${index === stations.length - 1 ? 'disabled' : ''}>↓</button>
-        <button type="button" class="danger" data-radio-remove="${index}">删除</button>
+        <button type="button" class="ghost" data-radio-up="${index}" title="上移" ${index === 0 || station.synced ? 'disabled' : ''}>↑</button>
+        <button type="button" class="ghost" data-radio-down="${index}" title="下移" ${index === stations.length - 1 || station.synced ? 'disabled' : ''}>↓</button>
+        <button type="button" class="danger" data-radio-remove="${index}" ${station.synced ? 'disabled title="订阅频道由同步任务维护"' : ''}>删除</button>
       </div>
     </div>`).join('');
+  const toggle = synced.length ? `<div class="inline-row" style="margin:8px 0">
+      <button type="button" class="ghost" data-radio-expand-synced>${state.radioShowSynced ? '收起订阅频道' : `展开订阅频道（${synced.length}）`}</button>
+      <span class="hint">订阅频道由同步任务整体维护，这里的编辑会在下次同步被覆盖</span>
+    </div>` : '';
   return `<div class="inline-row" style="margin-bottom:12px">
       <button type="button" class="ghost" data-radio-add>新增频道</button>
       <button type="button" class="ghost" data-radio-import>导入文件</button>
@@ -665,7 +694,135 @@ function radioEditorHtml() {
       <input type="file" id="radioImportFile" accept=".json,.txt,.list" hidden>
       <span class="hint">导入支持导出的 JSON，或每行「名称,地址」的文本（# 开头为注释）</span>
     </div>
-    ${rows || '<div class="empty">还没有电台频道，点「新增频道」或「导入文件」</div>'}`;
+    ${toggle}
+    ${rows || `<div class="empty">${synced.length ? `手动频道为空，当前共 ${synced.length} 个订阅频道` : '还没有电台频道，点「新增频道」「导入文件」或启用目录订阅'}</div>`}`;
+}
+
+function radioSubscriptions() {
+  if (!state.values.radio || typeof state.values.radio !== 'object') state.values.radio = {};
+  if (!Array.isArray(state.values.radio.subscriptions)) state.values.radio.subscriptions = [];
+  return state.values.radio.subscriptions;
+}
+
+function radioSubsHtml() {
+  const subs = radioSubscriptions();
+  const st = state.radioSync;
+  const busy = Boolean(st && st.running);
+  const rows = subs.map((sub, index) => {
+    const s = st && (st.sources || []).find(item => item.name === sub.name);
+    let status;
+    if (!st) status = state.radioSyncError ? `读取订阅状态失败：${state.radioSyncError}` : '正在读取订阅状态…';
+    else if (s && s.running) status = '正在同步：抓取 → 探活 → 清洗 → 部署…';
+    else if (s && s.last_run) status = `上次 ${s.last_run} ${s.last_ok ? '成功' : '失败'}：${s.last_message || '—'}｜下次 ${s.next_run || '—'}｜当前 ${s.station_count} 台`;
+    else if (s) status = `尚未运行过（${s.next_run || '—'}）`;
+    else status = sub.name ? '新来源：调度只认已保存配置，点「同步」可按当前表单立即试跑' : '来源名称不能为空';
+    return `<div class="station-row" style="margin-bottom:4px">
+      <div class="field"><label>来源名称</label><input type="text" data-sub-index="${index}" data-sub-key="name" value="${esc(sub.name || '')}" placeholder="全国电台 / 交通频率"></div>
+      <div class="field"><label>国家代码</label><input type="text" data-sub-index="${index}" data-sub-key="country" value="${esc(sub.country || 'CN')}" placeholder="CN"></div>
+      <div class="field"><label>标签过滤</label><input type="text" data-sub-index="${index}" data-sub-key="tag" value="${esc(sub.tag || '')}" placeholder="留空不过滤；如 news"></div>
+      <div class="field"><label>周期（小时）</label><input type="number" data-sub-index="${index}" data-sub-key="interval_hours" value="${sub.interval_hours ?? 24}" min="1" step="1"></div>
+      <div class="field"><label>候选上限</label><input type="number" data-sub-index="${index}" data-sub-key="limit" value="${sub.limit ?? 400}" min="1" max="500" step="1"></div>
+      <div class="field"><label>启用</label><input type="checkbox" data-sub-toggle="${index}" ${sub.enabled ? 'checked' : ''}></div>
+      <div class="row-actions">
+        <button type="button" class="ghost" data-sub-sync="${index}" ${busy ? 'disabled' : ''} title="按当前表单内容立即同步一次">同步</button>
+        <button type="button" class="danger" data-sub-remove="${index}">删除</button>
+      </div>
+    </div>
+    <div class="muted" style="margin:0 0 10px">${esc(status)}</div>`;
+  }).join('');
+  const summary = st ? `手动频道 ${st.manual_stations} · 订阅频道 ${st.synced_stations}` : '';
+  return `<div class="inline-row" style="margin-bottom:10px">
+      <button type="button" class="ghost" data-sub-add>新增来源</button>
+      <button type="button" class="ghost" data-sub-sync-all ${busy || subs.length === 0 ? 'disabled' : ''}>${busy ? `「${st.running}」同步中…` : '立即同步全部已启用'}</button>
+      <span class="hint">${esc(summary)}</span>
+    </div>
+    ${rows || '<div class="empty">还没有订阅来源，点「新增来源」</div>'}`;
+}
+
+function updateRadioSubsBox() {
+  const box = $('radioSubsBox');
+  if (!box) return;
+  box.innerHTML = radioSubsHtml();
+  bindRadioSubsControls(box);
+}
+
+function bindRadioSubsControls(root) {
+  root.querySelectorAll('[data-sub-index]').forEach(input => input.addEventListener('change', () => {
+    const sub = radioSubscriptions()[Number(input.dataset.subIndex)];
+    if (!sub) return;
+    const key = input.dataset.subKey;
+    if (key === 'interval_hours' || key === 'limit') {
+      let value = Number(input.value) || (key === 'limit' ? 400 : 24);
+      if (key === 'limit') value = Math.min(500, Math.max(1, value));
+      else value = Math.max(1, value);
+      sub[key] = value;
+    } else {
+      sub[key] = input.value.trim();
+    }
+  }));
+  root.querySelectorAll('[data-sub-toggle]').forEach(box => box.addEventListener('change', () => {
+    const sub = radioSubscriptions()[Number(box.dataset.subToggle)];
+    if (sub) sub.enabled = box.checked;
+  }));
+  root.querySelectorAll('[data-sub-sync]').forEach(btn => btn.addEventListener('click', () => {
+    const sub = radioSubscriptions()[Number(btn.dataset.subSync)];
+    if (sub) triggerRadioSync(sub);
+  }));
+  const add = root.querySelector('[data-sub-add]');
+  if (add) add.addEventListener('click', () => {
+    radioSubscriptions().push({ name: '', country: 'CN', tag: '', enabled: true, interval_hours: 24, limit: 400 });
+    renderPanel();
+  });
+  root.querySelectorAll('[data-sub-remove]').forEach(btn => btn.addEventListener('click', () => {
+    radioSubscriptions().splice(Number(btn.dataset.subRemove), 1);
+    renderPanel();
+  }));
+  const syncAll = root.querySelector('[data-sub-sync-all]');
+  if (syncAll) syncAll.addEventListener('click', () => triggerRadioSync(null));
+}
+
+async function loadRadioSync() {
+  try {
+    state.radioSync = await api('/api/radio/sync');
+    state.radioSyncError = '';
+  } catch (error) {
+    state.radioSyncError = error.message;
+  }
+  updateRadioSubsBox();
+}
+
+async function triggerRadioSync(sub) {
+  if (state.radioSyncBusy) return;
+  state.radioSyncBusy = true;
+  updateRadioSubsBox();
+  let started = false;
+  try {
+    const body = sub ? JSON.stringify({ subscription: { ...sub } }) : '{}';
+    const result = await api('/api/radio/sync', { method: 'POST', body });
+    if (result && result.ok === false) toast(result.error || '无法启动同步', 'bad');
+    else {
+      started = true;
+      toast(`已启动同步：${(result.sources || []).join('、') || '已启用来源'}`, 'ok');
+    }
+  } catch (error) {
+    toast(`同步请求失败：${error.message}`, 'bad');
+  }
+  state.radioSyncBusy = false;
+  await loadRadioSync();
+  if (!started) return;
+  let sawRunning = Boolean(state.radioSync && state.radioSync.running);
+  let ticks = 0;
+  const timer = setInterval(async () => {
+    ticks += 1;
+    await loadRadioSync();
+    const running = Boolean(state.radioSync && state.radioSync.running);
+    if (running) sawRunning = true;
+    if (ticks >= 90 || (sawRunning && !running)) {
+      clearInterval(timer);
+      // 同步结束后 NAS 配置已更新，重新拉取以展示新的订阅频道。
+      if (sawRunning) await loadConfig(true, false);
+    }
+  }, 4000);
 }
 
 /// 把任意来源的对象列表规整成 RadioStation 形状；缺名称时用地址兜底，无地址丢弃。

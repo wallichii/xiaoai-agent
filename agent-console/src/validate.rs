@@ -187,6 +187,32 @@ pub fn validate(config: &Yaml) -> anyhow::Result<()> {
             }
         }
     }
+    if let Some(subs) = get(&json, &["radio", "subscriptions"]).and_then(Json::as_array) {
+        let mut seen: std::collections::HashSet<String> = Default::default();
+        for (index, sub) in subs.iter().enumerate() {
+            let name = sub.get("name").and_then(Json::as_str).unwrap_or("").trim();
+            if name.is_empty() {
+                bail!("radio.subscriptions[{index}] 必须填写来源名称");
+            }
+            if !seen.insert(name.to_string()) {
+                bail!("订阅来源名称「{name}」重复，频道归属会互相覆盖");
+            }
+            if sub
+                .get("interval_hours")
+                .and_then(Json::as_f64)
+                .is_some_and(|v| v < 1.0)
+            {
+                bail!("radio.subscriptions[{index}]（{name}）interval_hours 不能小于 1");
+            }
+            if sub
+                .get("limit")
+                .and_then(Json::as_i64)
+                .is_some_and(|v| !(1..=500).contains(&v))
+            {
+                bail!("radio.subscriptions[{index}]（{name}）limit 取值范围 1-500");
+            }
+        }
+    }
 
     Ok(())
 }

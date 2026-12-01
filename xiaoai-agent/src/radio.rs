@@ -109,8 +109,25 @@ impl RadioService {
     }
 
     pub async fn list(&self) -> Value {
+        // 目录订阅后可能有数百台，全量返回会撑爆模型上下文；
+        // 只回名称/频率类字段并截断，播放匹配本来就在代码侧做全量。
+        const MAX_RETURNED: usize = 80;
+        let all = &self.config.radio.stations;
+        let stations: Vec<Value> = all
+            .iter()
+            .take(MAX_RETURNED)
+            .map(|s| {
+                json!({
+                    "name": s.name,
+                    "genre": s.genre,
+                    "region": s.region,
+                })
+            })
+            .collect();
         json!({
-            "stations": self.config.radio.stations.clone(),
+            "total": all.len(),
+            "returned": stations.len(),
+            "stations": stations,
         })
     }
 
@@ -259,6 +276,8 @@ mod tests {
             url: url.to_string(),
             genre: None,
             region: None,
+            synced: false,
+            source: None,
         }
     }
 
